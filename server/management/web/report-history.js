@@ -16,8 +16,12 @@ async function retryReportSnapshot(runId){
 function reportHistoryPanel(kind,period,items,selectedId,view){
  const panel=node('section',undefined,'panel report-history'),heading=node('div',undefined,'report-history-heading'),copy=node('div');
  copy.append(node('h2','历史快照'),node('p','快照保存生成时的统计结果，后续签到、请假、招新或续费不会改写旧版本。'));
+ const readOnly=hasStaffRole('owner');
+ if(!readOnly){
  const generate=button('生成该周期新快照',async()=>{generate.disabled=true;try{const result=await generateReportSnapshot(kind,period);if(result.run.status==='failed'){notify('本次生成失败，失败版本已保留，可在列表中重试');await view(null);}else{notify('已生成版本 '+result.run.version);await view(result.run.id);}}finally{generate.disabled=false;}});
- generate.dataset.action='generate-report';heading.append(copy,generate);panel.append(heading,node('p','自动任务只处理已结束的上一周和上一月；手动生成当前周期时会标记为“进行中快照”。','weekly-note'));
+ generate.dataset.action='generate-report';heading.append(generate);
+ }
+ heading.prepend(copy);panel.append(heading);
  const live=button('查看当前实时统计',()=>view(null),'secondary');live.dataset.action='live-report';if(!selectedId)live.disabled=true;
  if(!items.length){const empty=node('div','该周期还没有历史快照。','report-history-empty');empty.append(live);panel.append(empty);return panel;}
  const list=node('div',undefined,'report-run-list');
@@ -31,7 +35,7 @@ function reportHistoryPanel(kind,period,items,selectedId,view){
   if(run.status==='failed')card.append(node('p','生成失败，此版本没有报表内容；重试会生成新版本，原失败记录继续保留。','error'));
   const actions=node('div',undefined,'report-run-actions');
   if(run.status==='complete'){const open=button(run.id===selectedId?'正在查看':'查看此版本',()=>view(run.id),run.id===selectedId?'':'secondary');open.disabled=run.id===selectedId;open.dataset.action='view-report-version';open.dataset.runId=run.id;actions.append(open);}
-  if(run.status==='failed'){const retry=button('重试并生成新版本',async()=>{retry.disabled=true;try{const result=await retryReportSnapshot(run.id);if(result.run.status==='failed'){notify('重试仍未成功，新失败版本已保留');await view(null);}else{notify('重试成功，已生成版本 '+result.run.version);await view(result.run.id);}}finally{retry.disabled=false;}},'secondary');retry.dataset.action='retry-report';retry.dataset.runId=run.id;actions.append(retry);}
+  if(!readOnly&&run.status==='failed'){const retry=button('重试并生成新版本',async()=>{retry.disabled=true;try{const result=await retryReportSnapshot(run.id);if(result.run.status==='failed'){notify('重试仍未成功，新失败版本已保留');await view(null);}else{notify('重试成功，已生成版本 '+result.run.version);await view(result.run.id);}}finally{retry.disabled=false;}},'secondary');retry.dataset.action='retry-report';retry.dataset.runId=run.id;actions.append(retry);}
   if(run.status==='running')actions.append(node('span','请稍后刷新版本列表','muted'));
   card.append(actions);list.append(card);
  }

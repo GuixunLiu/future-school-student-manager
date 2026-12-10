@@ -1,9 +1,4 @@
-"""One-shot, externally scheduled generation of completed weekly/monthly reports.
-
-The web process never starts a background thread. A system scheduler invokes this
-module repeatedly; completed periods are skipped and failed latest runs get a new
-version on the next invocation.
-"""
+"""Generate completed weekly and monthly reports idempotently."""
 import argparse
 from datetime import datetime, timedelta
 import json
@@ -21,14 +16,12 @@ def due_periods(now):
             ('monthly', previous_month.strftime('%Y-%m')))
 
 
-def run_due_reports(store, org_id=None):
+def run_due_reports(store, org_id=None, *, owner_managed_only=False):
     with store.connect() as connection:
         with connection.transaction():
-            if org_id:
-                rows = connection.execute('SELECT id FROM organizations WHERE id=%s ORDER BY id',
-                                          (org_id,)).fetchall()
-            else:
-                rows = connection.execute('SELECT id FROM organizations ORDER BY id').fetchall()
+            rows = connection.execute('''SELECT id FROM organizations WHERE (%s::text IS NULL OR id=%s)
+                AND (NOT %s OR owner_manages_operations) ORDER BY id''',
+                (org_id, org_id, owner_managed_only)).fetchall()
     results = []
     for organization in rows:
         for kind, period_start in due_periods(store.clock()):

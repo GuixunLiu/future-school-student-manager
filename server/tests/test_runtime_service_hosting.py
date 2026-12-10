@@ -243,12 +243,14 @@ class RuntimeServiceFailureTests(unittest.TestCase):
     def test_occupied_port_fails_without_replacing_the_listener(self):
         with tempfile.TemporaryDirectory(prefix='runtime-occupied-port-') as folder:
             with socket.socket() as listener:
+                if hasattr(socket, 'SO_EXCLUSIVEADDRUSE'):
+                    listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
                 listener.bind(('127.0.0.1', 0))
                 listener.listen(2)
                 port = listener.getsockname()[1]
                 log_path = Path(folder) / 'occupied-port.log'
                 process, log = self.start(
-                    port, 'host=127.0.0.1 port=1 dbname=runtime_rehearsal_unused user=fiction', log_path)
+                    port, 'host=127.0.0.1 port=1 dbname=runtime_rehearsal_unused user=fiction connect_timeout=1', log_path)
                 try:
                     self.assertNotEqual(0, process.wait(timeout=30))
                     self.stop(process, log)

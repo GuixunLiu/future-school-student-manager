@@ -52,6 +52,7 @@ class RuntimeAcceptanceTests(unittest.TestCase):
                     self.assertEqual(200, client.get('/v1/me', headers=admin).status_code)
                     renewal = client.post('/v1/admin/renewals', headers=admin, json={
                         'student_id': 'student-a', 'course_id': 'course-a',
+                        'followup_teacher_id': 'teacher-a',
                         'units_added': 5, 'amount_cents': 64000, 'unit_price_cents': 12800,
                         'occurred_at': 100, 'source_ref': 'acceptance-renewal-source',
                         'reason': '虚构端到端续费', 'command_ref': 'acceptance-renewal-command'})

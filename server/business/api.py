@@ -1,11 +1,13 @@
 """Explicitly local-test APIs. No public deployment or real WeChat identity yet."""
 
 import asyncio
+import ipaddress
 import json
 import sqlite3
 import re
 from pathlib import Path
 from typing import Annotated
+from urllib.parse import urlsplit
 
 from fastapi import Depends, FastAPI, Header, Query, Request
 from fastapi.exceptions import RequestValidationError
@@ -17,16 +19,38 @@ from .security import new_token, token_digest
 from .store import Problem, Store, uid
 
 
+_LOOPBACK_HOST = re.compile(r"(?:localhost|127\.0\.0\.1|\[::1\])(?::[0-9]{1,5})?")
+_PUBLIC_ORIGIN = re.compile(r"https?://(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}(?::[0-9]{1,5})?")
+
+
 class LocalGuard:
-    """Bound body memory/time before parsing; reject non-loopback pilot access."""
-    def __init__(self, app, allow_test_client=False):
+    """Bound body memory/time before parsing; reject access outside the configured entry."""
+    def __init__(self, app, allow_test_client=False, public_origin=None, trusted_proxies=(),
+                 *, body_limits=None, runtime_pictures=False):
         self.app, self.allow_test_client = app, allow_test_client
+        self.body_limits = body_limits or {}
+        self.runtime_pictures = runtime_pictures
+        origin = (public_origin or "").strip().lower()
+        if origin and not _PUBLIC_ORIGIN.fullmatch(origin):
+            raise ValueError("public_origin must be a bare http(s) origin without path or query")
+        self.public_origin = origin or None
+        self.public_host = urlsplit(origin).netloc if origin else None
+        self.trusted_proxies = set()
+        for item in trusted_proxies:
+            text = str(item).strip()
+            if not text:
+                continue
+            try:
+                ipaddress.ip_address(text)
+            except ValueError as error:
+                raise ValueError(f"trusted proxy must be an IP address: {text}") from error
+            self.trusted_proxies.add(text)
 
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
             return await self.app(scope, receive, send)
         client = (scope.get("client") or ("", 0))[0]
-        allowed = {"127.0.0.1", "::1"} | ({"testclient"} if self.allow_test_client else set())
+        allowed = {"127.0.0.1", "::1", *self.trusted_proxies} | ({"testclient"} if self.allow_test_client else set())
         headers = [(b"cache-control", b"no-store"), (b"x-content-type-options", b"nosniff"),
                    (b"content-security-policy", b"default-src 'none'; frame-ancestors 'none'"),
                    (b"referrer-policy", b"no-referrer")]
@@ -44,15 +68,31 @@ class LocalGuard:
             return await reject(403, "local_test_only")
         hosts = [v.decode("latin-1").lower() for k, v in scope.get("headers", []) if k.lower() == b"host"]
         host = hosts[0] if len(hosts) == 1 else ""
-        if not re.fullmatch(r"(?:localhost|127\.0\.0\.1|\[::1\])(?::[0-9]{1,5})?", host) and not (self.allow_test_client and host == "testserver"):
+        local_host = bool(_LOOPBACK_HOST.fullmatch(host)) or (self.allow_test_client and host == "testserver")
+        if not local_host and host != self.public_host:
             return await reject(403, "invalid_host")
         origins = [v.decode("latin-1").lower() for k, v in scope.get("headers", []) if k.lower() == b"origin"]
-        if origins and (len(origins) != 1 or origins[0] != scope.get("scheme", "http") + "://" + host):
-            return await reject(403, "cross_origin_rejected")
+        if origins:
+            permitted = set()
+            if local_host:
+                permitted.add(scope.get("scheme", "http") + "://" + host)
+            if self.public_origin and host == self.public_host:
+                permitted.add(self.public_origin)
+            if len(origins) != 1 or origins[0] not in permitted:
+                return await reject(403, "cross_origin_rejected")
         if scope.get("path") in {"/", "/workspace.js", "/workspace.css", "/runtime", "/runtime.js", "/runtime.css"}:
             headers = [(k, v) if k != b"content-security-policy" else (k, b"default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self'; img-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'") for k, v in headers]
+        if scope.get("path") == "/v1/wechat/parents":
+            headers = [(k, v) if k != b"content-security-policy" else (k, b"default-src 'none'; style-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'") for k, v in headers]
+            # Native forms need a same-origin Origin header while cross-site referrers stay private.
+            headers = [(k, b"same-origin" if k == b"referrer-policy" else v) for k, v in headers]
+        if self.runtime_pictures and scope.get("path") == "/runtime":
+            headers = [(k, v.replace(b"img-src 'self';", b"img-src 'self' blob:;")) if k == b"content-security-policy"
+                       else (k, v) for k, v in headers]
+        body_limit = self.body_limits.get((scope["method"], scope.get("path")), 16384)
         lengths = [value for key, value in scope.get("headers", []) if key.lower() == b"content-length"]
-        if lengths and (len(lengths) != 1 or len(lengths[0]) > 5 or not lengths[0].isdigit() or int(lengths[0]) > 16384):
+        if lengths and (len(lengths) != 1 or len(lengths[0]) > len(str(body_limit))
+                        or not lengths[0].isdigit() or int(lengths[0]) > body_limit):
             return await reject(413, "body_limit")
         body = bytearray()
 
@@ -62,7 +102,7 @@ class LocalGuard:
                 if message["type"] == "http.disconnect":
                     return False
                 body.extend(message.get("body", b""))
-                if len(body) > 16384:
+                if len(body) > body_limit:
                     raise OverflowError
                 if not message.get("more_body", False):
                     return True

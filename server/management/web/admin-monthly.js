@@ -3,6 +3,16 @@ let adminMonth='';
 function shiftMonth(month,offset){const [year,part]=month.split('-').map(Number),value=new Date(Date.UTC(year,part-1+offset,1));return value.toISOString().slice(0,7);}
 function monthlyTime(seconds){return new Intl.DateTimeFormat('zh-CN',{timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false}).format(new Date(seconds*1000));}
 function monthlyMetric(label,value,unit){const item=node('div',undefined,'monthly-metric');item.append(node('span',label),node('strong',String(value)),node('small',unit));return item;}
+function monthlyRegistrationTime(item,month){
+ if(item.month_only)return month+'（仅记录月份）';
+ return item.occurred_on||monthlyTime(item.occurred_at);
+}
+function monthlyRegistrationStudent(item){
+ const cell=node('td',item.student_name);
+ if(item.historical)cell.append(node('small','历史补录','revision'));
+ return cell;
+}
+function monthlyReceipt(cents){return cents==null?'—':(cents/100).toFixed(2)+' 元';}
 function monthlyTable(title,headers,items,empty,render){
  const panel=node('section',undefined,'panel monthly-table');panel.append(node('h2',title));const scroll=node('div',undefined,'table-scroll'),table=node('table');table.setAttribute('aria-label',title);const head=node('thead'),headRow=node('tr');for(const label of headers)headRow.append(node('th',label));head.append(headRow);const body=node('tbody');
  if(!items.length){const row=node('tr'),cell=node('td',empty);cell.colSpan=headers.length;cell.className='empty';row.append(cell);body.append(row);}
@@ -21,10 +31,34 @@ async function adminMonthlyReport(month=adminMonth||chinaToday().slice(0,7),runI
  form.addEventListener('submit',async event=>{event.preventDefault();submit.disabled=true;try{await adminMonthlyReport(date.value);}catch(error){showError(error);}finally{submit.disabled=false;}});
  const versions=hasStaffRole('campus_admin')?node('div'):reportHistoryPanel('monthly',adminMonth,history.items,selected?.id||null,id=>adminMonthlyReport(adminMonth,id));
  if(selected&&!data){const failed=node('section',undefined,'panel report-failed');failed.append(node('h2','版本 '+selected.version+' 生成失败'),node('p','此版本没有可展示的报表内容。请在上方历史快照中重试，系统会生成一个新版本。','error'));$('main').replaceChildren(heading,filter,versions,failed);return;}
- const overall=data.overall,metrics=node('section',undefined,'panel monthly-metrics');metrics.append(monthlyMetric('招新人数',overall.new_students,'人'),monthlyMetric('续费人数',overall.renewal_students,'人（去重）'),monthlyMetric('续费笔数',overall.renewal_events,'笔'),monthlyMetric('续费课时',lessonHours(overall.renewal_units),'课时'),monthlyMetric('实收金额',(overall.renewal_amount_cents/100).toFixed(2),'元'));
+ const overall=data.overall,receipts=data.receipts,metrics=node('section',undefined,'panel monthly-metrics');
+ const renewalHours=overall.renewal_events&&receipts?.unrecorded_renewal_units===overall.renewal_events?'—':lessonHours(overall.renewal_units);
+ metrics.append(monthlyMetric('招新人数',overall.new_students,'人'),monthlyMetric('续费人数',overall.renewal_students,'人（去重）'),
+  monthlyMetric('续费笔数',overall.renewal_events,'笔'),monthlyMetric('续费课时',renewalHours,'课时'));
+ if(receipts){
+  const enrollmentAmount=overall.new_students&&receipts.unrecorded_enrollment_amounts===overall.new_students?
+   '—':(receipts.enrollment_amount_cents/100).toFixed(2);
+  metrics.append(monthlyMetric('招新实收',enrollmentAmount,'元'));
+ }
+ metrics.append(monthlyMetric('续费实收',(overall.renewal_amount_cents/100).toFixed(2),'元'));
  const source=selected?'历史快照 · 版本 '+selected.version+' · 生成于 '+reportTime(selected.created_at)+'，此后业务变化不会改写此页。':'当前实时统计 · 查询于 '+reportTime(data.generated_at)+'。';
- const note=node('p',source+(data.final_period?' 自然月已结束。':' 本月尚未结束，这是进行中的数据，不是最终报表。')+' 金额按续费时的实收快照汇总，不计入期初、签到或普通调账。'+(data.details_truncated?' 明细按时间顺序最多显示前 1000 条，汇总仍包含全部记录。':''),'weekly-note');
- const enrollments=monthlyTable('招新明细',['时间','学生','入班班级','来源编号','经办人'],data.enrollments,'本月没有招新记录',item=>[monthlyTime(item.occurred_at),item.student_name,item.class_name,item.source_ref,item.actor_name]);
- const renewals=monthlyTable('续费明细',['时间','学生','课程','续费课时','实收金额','成交单价','原因','来源编号','经办人'],data.renewals,'本月没有续费记录',item=>{const units=node('td','+'+teacherLessonHours(item.units_added),'monthly-units');return[monthlyTime(item.occurred_at),item.student_name,item.course_name,units,(item.amount_cents/100).toFixed(2)+' 元',(item.unit_price_cents/100).toFixed(2)+' 元 / 课时',item.reason,item.source_ref,item.actor_name];});
+ const missing=receipts?[
+  receipts.unrecorded_enrollment_amounts?receipts.unrecorded_enrollment_amounts+' 笔招新未登记金额':'',
+  receipts.unrecorded_renewal_units?receipts.unrecorded_renewal_units+' 笔续费未记录课时':'',
+ ].filter(Boolean).join('，'):'';
+ const note=node('p',source+(data.final_period?' 自然月已结束。':' 本月仍在统计中。')+
+  (receipts?' 汇总包含线上登记与历史补录。':'')+(missing?' '+missing+'；金额和课时按已登记数值汇总。':'')+
+  (data.details_truncated?' 明细按时间顺序最多显示前 1000 条，汇总包含全部记录。':''),'weekly-note');
+ const enrollments=monthlyTable('招新明细',['时间','学生','入班班级 / 课程','招新实收','推荐教师','体验课教师','来源编号','经办人'],
+  data.enrollments,'本月没有招新记录',item=>[monthlyRegistrationTime(item,adminMonth),monthlyRegistrationStudent(item),
+   item.class_name||'—',monthlyReceipt(item.amount_cents),item.recommended_teacher_name||'—',item.trial_teacher_name||'—',
+   item.source_ref||'—',item.actor_name||'—']);
+ const renewals=monthlyTable('续费明细',['时间','学生','课程','续费课时','实收金额','成交单价','跟进老师','原因','来源编号','经办人'],
+  data.renewals,'本月没有续费记录',item=>{
+   const units=node('td',item.units_added==null?'—':'+'+teacherLessonHours(item.units_added),'monthly-units');
+   return [monthlyRegistrationTime(item,adminMonth),monthlyRegistrationStudent(item),item.course_name||'—',units,
+    monthlyReceipt(item.amount_cents),item.unit_price_cents==null?'—':monthlyReceipt(item.unit_price_cents)+' / 课时',
+    item.followup_teacher_name||'—',item.reason||'—',item.source_ref||'—',item.actor_name||'—'];
+  });
  $('main').replaceChildren(heading,filter,versions,metrics,note,enrollments,renewals);
 }

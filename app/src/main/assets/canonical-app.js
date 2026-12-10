@@ -14,6 +14,7 @@ function canonicalStoreForApp(){
   if(!canonicalStore){
     canonicalStore=ManagementSnapshotStore.create({storage:localStorage,key:STORAGE_KEY,onPublish:(next,raw)=>{
       state=next;committedStateSnapshot=raw;invalidatePageCache();
+      if(typeof refreshClassSpaceKioskAttendance==='function')refreshClassSpaceKioskAttendance();
       // Preserve existing local backups/reminders without invoking legacy save
       // or mirror capture hooks. These observers do not change commit success.
       try{syncNativeReminders();createNativeBackup('每日自动备份',false);}catch(_){}

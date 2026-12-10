@@ -22,15 +22,20 @@ def check_password(value: str) -> str:
     return value
 
 
-def password_hash(value: str) -> str:
-    check_password(value)
+def password_hash(value: str, *, enforce_length: bool = True) -> str:
+    if enforce_length:
+        check_password(value)
+    elif not isinstance(value, str) or not value:
+        raise ValueError("Password must not be empty")
     salt = secrets.token_hex(16)
     digest = hashlib.pbkdf2_hmac("sha256", value.encode(), bytes.fromhex(salt), ITERATIONS).hex()
     return f"pbkdf2_sha256${ITERATIONS}${salt}${digest}"
 
 
-def verify_password(value: str, encoded: str | None) -> bool:
-    if not isinstance(value, str) or len(value) > 128 or len(value.encode()) > 1024:
+def verify_password(value: str, encoded: str | None, *, enforce_length: bool = True) -> bool:
+    if not isinstance(value, str) or not value:
+        return False
+    if enforce_length and (len(value) > 128 or len(value.encode()) > 1024):
         return False
     # Unknown accounts do the same hash work, without a real password to disclose.
     if encoded is None:

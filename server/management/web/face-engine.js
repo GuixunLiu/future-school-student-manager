@@ -1,6 +1,8 @@
 'use strict';
 const FaceEngine=(()=>{
  const MODEL='sface-int8bq-v1';
+ // Change this cache name when either of the two public binaries changes.
+ const BINARY_CACHE='future-school-face-binaries-ec8580a-487a139';
  let librariesPromise=null,modelsPromise=null,sessionPromise=null,stream=null,cameraAttempt=0;
  const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
  function script(src){return new Promise((resolve,reject)=>{const element=document.createElement('script');element.src=src;element.async=true;element.onload=resolve;element.onerror=()=>{element.remove();reject(new Error('人脸组件加载失败，请检查网络后重试'));};document.head.appendChild(element);});}
@@ -11,20 +13,65 @@ const FaceEngine=(()=>{
  function aligned(input,result){const points=landmarks(result),matrix=points&&transform(points);if(!matrix)throw new Error('无法定位完整五官，请正对镜头');const canvas=document.createElement('canvas');canvas.width=112;canvas.height=112;const context=canvas.getContext('2d',{willReadFrequently:true});context.imageSmoothingEnabled=true;context.imageSmoothingQuality='high';context.setTransform(matrix.a,matrix.b,-matrix.b,matrix.a,matrix.tx,matrix.ty);context.drawImage(input,0,0);context.setTransform(1,0,0,1,0,0);return canvas;}
  function tensor(canvas){const rgba=canvas.getContext('2d',{willReadFrequently:true}).getImageData(0,0,112,112).data,plane=112*112,data=new Float32Array(plane*3);for(let pixel=0;pixel<plane;pixel++){data[pixel]=rgba[pixel*4];data[plane+pixel]=rgba[pixel*4+1];data[plane*2+pixel]=rgba[pixel*4+2];}return new ort.Tensor('float32',data,[1,3,112,112]);}
  function normalize(values){const vector=Array.from(values,Number),norm=Math.sqrt(vector.reduce((sum,value)=>sum+value*value,0));if(!norm||!Number.isFinite(norm))throw new Error('人脸特征生成失败');return vector.map(value=>value/norm);}
- function model(){if(sessionPromise)return sessionPromise;ort.env.wasm.numThreads=1;ort.env.wasm.simd=true;ort.env.wasm.wasmPaths={mjs:'/face-runtime/ort-wasm-simd-threaded.mjs',wasm:'/face-runtime/ort-wasm-simd-threaded.wasm'};sessionPromise=ort.InferenceSession.create('/face-models/sface_int8bq.onnx',{executionProviders:['wasm'],graphOptimizationLevel:'all',executionMode:'sequential'}).catch(error=>{sessionPromise=null;throw error;});return sessionPromise;}
- async function prepare(progress){if(!modelsPromise)modelsPromise=libraries().then(async()=>{progress?.('正在加载人脸检测模型…');await Promise.all([faceapi.nets.tinyFaceDetector.loadFromUri('/face-models'),faceapi.nets.faceLandmark68TinyNet.loadFromUri('/face-models'),model()]);}).catch(error=>{modelsPromise=null;throw error;});await modelsPromise;}
+ async function binary(path){
+  const request=new Request(path,{credentials:'omit'});
+  let cache;
+  try{
+   cache=await globalThis.caches?.open(BINARY_CACHE);
+   const saved=await cache?.match(request);
+   if(saved)return new Uint8Array(await saved.arrayBuffer());
+  }catch(_){}
+  const response=await fetch(request);
+  if(!response.ok)throw new Error('人脸模型下载失败，请检查网络后重试');
+  if(cache)cache.put(request,response.clone()).catch(()=>{});
+  return new Uint8Array(await response.arrayBuffer());
+ }
+ function model(){
+  if(!sessionPromise)sessionPromise=Promise.all([
+   libraries(),binary('/face-runtime/ort-wasm-simd-threaded.wasm'),binary('/face-models/sface_int8bq.onnx')
+  ]).then(([,wasm,embedding])=>{
+   ort.env.wasm.numThreads=1;
+   ort.env.wasm.simd=true;
+   ort.env.wasm.wasmPaths={mjs:'/face-runtime/ort-wasm-simd-threaded.mjs',wasm:'/face-runtime/ort-wasm-simd-threaded.wasm'};
+   ort.env.wasm.wasmBinary=wasm;
+   return ort.InferenceSession.create(embedding,{executionProviders:['wasm'],graphOptimizationLevel:'all',executionMode:'sequential'});
+  }).catch(error=>{sessionPromise=null;throw error;});
+  return sessionPromise;
+ }
+ async function prepare(){
+  if(!modelsPromise)modelsPromise=Promise.all([
+   libraries().then(()=>Promise.all([
+    faceapi.nets.tinyFaceDetector.loadFromUri('/face-models'),
+    faceapi.nets.faceLandmark68TinyNet.loadFromUri('/face-models')
+   ])),
+   model()
+  ]).catch(error=>{modelsPromise=null;throw error;});
+  await modelsPromise;
+ }
  async function descriptor(input){await prepare();const results=await faceapi.detectAllFaces(input,new faceapi.TinyFaceDetectorOptions({inputSize:224,scoreThreshold:.65})).withFaceLandmarks(true);if(results.length!==1)return null;const result=results[0],box=result.detection.box,width=Number(input.videoWidth||input.naturalWidth||input.width||0);if(result.detection.score<.72||!width||box.width<width*.2||box.width>width*.9)throw new Error('请靠近镜头，保持光线充足并确保只有一人入镜');const session=await model(),outputs=await session.run({data:tensor(aligned(input,result))}),feature=outputs.fc1||outputs[session.outputNames[0]];return normalize(feature.data);}
- async function open(video){
+ async function open(video,facingMode='user'){
   stop();
+  video.srcObject=null;
   const attempt=cameraAttempt;
   if(!window.isSecureContext)throw new Error('摄像头需要 HTTPS 安全连接或本机验收环境');
   if(!navigator.mediaDevices?.getUserMedia)throw new Error('当前浏览器不支持摄像头，请使用新版 Chrome 或 Edge');
-  const requested=await navigator.mediaDevices.getUserMedia({video:{facingMode:'user',width:{ideal:640},height:{ideal:480}},audio:false});
+  const rear=facingMode==='environment';
+  let requested;
+  try{
+   requested=await navigator.mediaDevices.getUserMedia({
+    video:{facingMode:rear?{exact:'environment'}:{ideal:'user'},width:{ideal:640},height:{ideal:480}},audio:false
+   });
+  }catch(error){
+   if(rear&&['OverconstrainedError','NotFoundError'].includes(error.name))throw new Error('未找到可用的后置摄像头，请使用前置摄像头');
+   throw error;
+  }
   if(attempt!==cameraAttempt||!video.isConnected){
    requested.getTracks().forEach(track=>track.stop());
    throw new Error('摄像头操作已取消');
   }
-  stream=requested;video.srcObject=requested;
+  stream=requested;
+  video.dataset.facingMode=requested.getVideoTracks()[0]?.getSettings?.()?.facingMode||facingMode;
+  video.srcObject=requested;
   try{await video.play();}catch(error){stop(video);throw error;}
   if(attempt!==cameraAttempt)throw new Error('摄像头操作已取消');
   return requested;

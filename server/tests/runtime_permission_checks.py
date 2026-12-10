@@ -6,16 +6,29 @@ from unittest.mock import patch
 import psycopg
 from psycopg.rows import dict_row
 
-from business.security import password_hash
+from business.security import password_hash, token_digest
 from business.store import Problem
-from management.runtime_permissions import provision_first_owner
+from management.runtime_permissions import provision_first_administrator, provision_first_owner
 
-ADMIN = 'wxu_'+'a'*43
+ADMIN = 'wxu_'+'z'*43
+OWNER = 'wxu_'+'a'*43
 TEACHER = 'wxu_'+'u'*43
 PASSWORD = 'Fiction permission alignment password 2026!'
 
 
 class PermissionAlignmentChecks:
+    def provision_management_fixture(self, db, password=PASSWORD):
+        db.execute("""INSERT INTO user_credentials VALUES('org-fiction','admin-a',%s,1)
+            ON CONFLICT(org_id,user_id) DO NOTHING""", (password_hash(password),))
+        provision_first_owner(db, 'fiction', 'fiction-admin-a', owner_duties=False)
+        provision_first_administrator(db, 'fiction', 'organization-admin',
+                                      display_name='虚构管理员', password=password)
+        user = db.execute("SELECT id FROM users WHERE login='organization-admin'").fetchone()
+        db.execute("""INSERT INTO auth_sessions VALUES
+            ('session-organization-admin','org-fiction',%s,%s,1,100000,NULL)""",
+            (user['id'], token_digest(ADMIN)))
+        return user['id']
+
     def test_permission_concurrent_approval_and_new_request_do_not_deadlock_or_double_credit(self):
         north, south, admin, other, reviewer = self.permission_fixture()
         data = dict(units=1200, expected_revision=1, reason='虚构并发调整', command_ref='pending-first')
@@ -56,7 +69,7 @@ class PermissionAlignmentChecks:
         data = self.renewal_data()
         self.assert_problem(409, 'renewal_campus_required', self.store.admin_renewal, ADMIN, data)
         self.assert_problem(403, 'shared_student', self.store.admin_renewal, admin, dict(data, campus_id=north))
-        self.store.admin_renewal(ADMIN, dict(data, campus_id=south))
+        self.store.admin_renewal(ADMIN, dict(data, campus_id=south, followup_teacher_id='teacher-b'))
         self.assertEqual(0, self.store.admin_monthly_report(admin)['overall']['renewal_events'])
         self.assertEqual(1, self.store.admin_monthly_report(other)['overall']['renewal_events'])
         with psycopg.connect(self.conninfo) as db:
@@ -64,13 +77,13 @@ class PermissionAlignmentChecks:
         self.assertEqual(1, self.store.admin_monthly_report(other)['overall']['renewal_events'])
 
     def permission_fixture(self):
-        north = self.store.admin_create_campus(ADMIN, '虚构北校区')['id']
-        south = self.store.admin_create_campus(ADMIN, '虚构南校区')['id']
+        north = self.store.admin_create_campus(OWNER, '虚构北校区')['id']
+        south = self.store.admin_create_campus(OWNER, '虚构南校区')['id']
         hashed = password_hash(PASSWORD)
         with psycopg.connect(self.conninfo, row_factory=dict_row) as db:
-            for user in ('admin-a', 'teacher-a', 'teacher-b'):
+            for user in ('teacher-a', 'teacher-b'):
                 db.execute("INSERT INTO user_credentials VALUES('org-fiction',%s,%s,1)", (user, hashed))
-            provision_first_owner(db, 'fiction', 'fiction-admin-a')
+            self.provision_management_fixture(db)
             db.execute("INSERT INTO teacher_campuses VALUES('org-fiction','teacher-a',%s),('org-fiction','teacher-b',%s)", (north, south))
         for classroom, campus in (('class-a', north), ('class-b', south)):
             self.store.assign_class_campus(ADMIN, classroom, {
@@ -84,6 +97,16 @@ class PermissionAlignmentChecks:
             tokens.append(self.store.login('', login, PASSWORD, login)['access_token'])
         return north, south, *tokens
 
+    def test_campus_class_list_names_include_assigned_cross_campus_teachers(self):
+        _, _, campus_admin, _, _ = self.permission_fixture()
+        with psycopg.connect(self.conninfo) as db:
+            db.execute("INSERT INTO teacher_classes VALUES('org-fiction','teacher-b','class-a')")
+        rows = self.store.admin_classes(campus_admin)['items']
+        self.assertEqual(['class-a'], [row['id'] for row in rows])
+        self.assertEqual(['teacher-a','teacher-b'], rows[0]['teacher_ids'])
+        self.assertEqual(['虚构教师甲','虚构教师乙'], rows[0]['teacher_names'])
+        self.assertEqual(['teacher-a'], [row['id'] for row in self.store.admin_teachers(campus_admin)['items']])
+
     def test_permission_campus_renewal_checks_scope_on_duplicate_and_shared_students(self):
         north, south, admin, other, reviewer = self.permission_fixture()
         data = self.renewal_data(campus_id=north)
@@ -91,7 +114,7 @@ class PermissionAlignmentChecks:
         self.assertEqual(north, result['campus_id'])
         self.assertTrue(self.store.admin_renewal(admin, data)['duplicate'])
         self.assert_problem(404, 'campus_scope', self.store.admin_renewal, other, data)
-        self.assert_problem(403, 'admin_required', self.store.admin_renewal, reviewer, data)
+        self.assert_problem(409, 'source_ref_conflict', self.store.admin_renewal, reviewer, data)
         with psycopg.connect(self.conninfo) as db:
             db.execute("UPDATE organization_staff_access SET campus_id=%s WHERE user_id=(SELECT id FROM users WHERE login='north-admin')", (south,))
         self.assert_problem(404, 'campus_scope', self.store.admin_renewal, admin, data)
@@ -105,7 +128,7 @@ class PermissionAlignmentChecks:
         north, south, admin, other, reviewer = self.permission_fixture()
         self.store.admin_renewal(admin, self.renewal_data(campus_id=north))
         self.store.admin_renewal(other, self.renewal_data(command='south-renewal', source='south-ref',
-            student_id='student-b', course_id='course-b', campus_id=south))
+            student_id='student-b', course_id='course-b', campus_id=south, followup_teacher_id='teacher-b'))
         self.assertEqual(1, self.store.admin_monthly_report(admin, '1970-01')['overall']['renewal_events'])
         self.assertEqual(2, self.store.admin_monthly_report(ADMIN, '1970-01')['overall']['renewal_events'])
         report = self.store.admin_monthly_report(admin, '1970-01')
@@ -146,21 +169,22 @@ class PermissionAlignmentChecks:
     def test_permission_campus_account_changes_cannot_take_over_privileged_or_other_campus_users(self):
         north, south, admin, other, reviewer = self.permission_fixture()
         data = self.account_password_data(expected_version=0)
-        self.assert_problem(404, 'teacher_account_missing', self.store.admin_reset_account_password, admin, 'teacher-b', data)
-        self.assertTrue(self.store.admin_reset_account_password(admin, 'teacher-a', data)['password_changed'])
+        self.assert_problem(403, 'admin_required', self.store.admin_reset_account_password, admin, 'teacher-b', data)
+        self.assert_problem(403, 'admin_required', self.store.admin_reset_account_password, admin, 'teacher-a', data)
+        self.assertTrue(self.store.admin_reset_account_password(ADMIN, 'teacher-a', data)['password_changed'])
         self.store.set_staff_access(ADMIN, dict(login='fiction-teacher-a', role='campus_admin',
             campus_id=south, display_name=None, password=None, reason='虚构兼任保护'))
-        self.assert_problem(403, 'staff_account_protected', self.store.admin_reset_account_password,
+        self.assert_problem(403, 'admin_required', self.store.admin_reset_account_password,
                             admin, 'teacher-a', dict(data, command_ref='protected-reset', expected_version=1))
-        self.assert_problem(403, 'staff_account_protected', self.store.admin_set_account_status,
+        self.assert_problem(403, 'admin_required', self.store.admin_set_account_status,
                             admin, 'teacher-a', self.account_status_data())
         self.assertFalse(next(row for row in self.store.admin_accounts(admin)['items'] if row['id']=='teacher-a')['editable'])
 
     def test_permission_balance_request_is_scoped_and_approval_is_atomic(self):
         north, south, admin, other, reviewer = self.permission_fixture()
         data = dict(units=1200, expected_revision=1, reason='虚构待审核调整', command_ref='request-1')
-        self.assert_problem(403, 'owner_required', self.store.owner_adjust_balance, TEACHER, 'student-a', data)
-        self.assert_problem(403, 'owner_required', self.store.owner_adjust_balance, admin, 'student-a', data)
+        self.assert_problem(403, 'account_admin_required', self.store.owner_adjust_balance, TEACHER, 'student-a', data)
+        self.assert_problem(403, 'account_admin_required', self.store.owner_adjust_balance, admin, 'student-a', data)
         self.assert_problem(403, 'campus_admin_required', self.store.submit_balance_request, TEACHER, 'student-a', data)
         self.assert_problem(404, 'campus_scope', self.store.submit_balance_request, other, 'student-a', data)
         with ThreadPoolExecutor(max_workers=2) as pool:
@@ -170,7 +194,7 @@ class PermissionAlignmentChecks:
         self.assertEqual(10, self.read("SELECT units FROM student_balances WHERE student_id='student-a'")['units'])
         self.assertEqual([], self.store.balance_requests(other)['items'])
         self.assert_problem(403, 'balance_request_required', self.store.balance_requests, reviewer)
-        self.assert_problem(403, 'owner_required', self.store.decide_balance_request, admin, request_id,
+        self.assert_problem(403, 'account_admin_required', self.store.decide_balance_request, admin, request_id,
                             dict(action='approved', expected_version=1, reason='虚构越权审批'))
         decision = dict(action='approved', expected_version=1, reason='虚构老板核对')
         with patch.object(self.store, '_audit', side_effect=RuntimeError('approval rollback')):
@@ -214,8 +238,10 @@ class PermissionAlignmentChecks:
         north, south, admin, other, reviewer = self.permission_fixture()
         client = TestClient(create_app(self.conninfo, lambda: 1000, allow_test_client=True))
         data = dict(units=900, expected_revision=1, reason='虚构接口核对', command_ref='http-balance')
-        self.assertEqual(404, client.put('/v1/teacher/students/student-a/balance', json=data,
-                         headers={'Authorization':'Bearer '+TEACHER}).status_code)
+        denied = client.put('/v1/teacher/students/student-a/balance', json=dict(data,class_id='class-a'),
+                            headers={'Authorization':'Bearer '+TEACHER})
+        self.assertEqual(403, denied.status_code)
+        self.assertEqual('teacher_roster_closed', denied.json()['error']['code'])
         self.assertEqual(403, client.put('/v1/owner/students/student-a/balance', json=data,
                          headers={'Authorization':'Bearer '+TEACHER}).status_code)
         created = client.post('/v1/admin/students/student-a/balance-request', json=data,

@@ -1,7 +1,7 @@
 'use strict';
 let adminWeek='';
 function shiftWeek(week,days){const value=new Date(week+'T00:00:00Z');value.setUTCDate(value.getUTCDate()+days);return value.toISOString().slice(0,10);}
-function adminIdentity(){$('identity').replaceChildren(node('span',identity.display_name+' · 管理员'),button('退出',logout,'secondary'));}
+function adminIdentity(){managementIdentity();}
 async function adminWeeklyReport(week=adminWeek||mondayFor(chinaToday()),runId=null){
  const selectedWeek=mondayFor(week),detail=runId?await api('/v1/admin/report-runs/'+encodeURIComponent(runId)):null;
  const data=runId?detail.payload:await api('/v1/admin/reports/weekly?week_start='+encodeURIComponent(selectedWeek));

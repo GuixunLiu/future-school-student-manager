@@ -26,7 +26,9 @@ function rosterSyncSection(title,note,items,kind,studentId=null){const section=n
 async function adminRosterSyncDashboard(studentId,receipt=null){
  const data=await api('/v1/admin/students/'+encodeURIComponent(studentId)+'/future-lessons');adminIdentity();
  const student=data.student,heading=node('div',undefined,'runtime-summary'),copy=node('div');copy.append(node('h1','后续课次名单同步'),node('p','先预览再确认。只处理该学生当前班级中尚未开始且未取消的课次，不修改历史签到、课时余额或扣课流水。'));
- const actions=node('div',undefined,'toolbar');actions.append(button('返回学生列表',()=>adminRenewalDashboard(),'secondary'),button('招新登记',()=>adminEnrollmentDashboard(),'secondary'),button(receipt?'再次检查':'刷新预览',()=>adminRosterSyncDashboard(studentId),'secondary'));heading.append(copy,actions);
+ const actions=node('div',undefined,'toolbar');actions.append(button('返回学生列表',()=>adminRenewalDashboard(),'secondary'));
+ if(hasStaffRole('campus_admin'))actions.append(button('纳新登记',()=>adminEnrollmentDashboard(),'secondary'));
+ actions.append(button(receipt?'再次检查':'刷新预览',()=>adminRosterSyncDashboard(studentId),'secondary'));heading.append(copy,actions);
  const sections=[heading],summary=node('section',undefined,'panel roster-student');summary.append(node('h2',student.name+' · '+student.external_ref),node('p','当前班级：'+((student.class_names||[]).join('、')||'未分班')),node('p','服务器预览时间：'+monthlyTime(data.server_time)));sections.push(summary);
  if(receipt){const done=node('section',undefined,'panel roster-receipt');done.append(node('h2',receipt.synced_count?'名单同步完成':'核对完成，本次未新增名单'),node('p','本次同步 '+receipt.synced_count+' 节课；待核对 '+receipt.skipped_count+' 节；原已存在 '+receipt.already_present_count+' 节。'),node('p','余额和历史签到均未改变，操作已记录审计。'));if(receipt.synced_lessons.length)done.append(rosterSyncTable(receipt.synced_lessons,'ready'));sections.push(done);}
  const metrics=node('div',undefined,'roster-metrics');for(const [label,count] of [['可同步',data.ready_count],['待核对',data.skipped_count],['已存在',data.already_present_count]]){const metric=node('section',undefined,'panel roster-metric');metric.append(node('span',label),node('strong',String(count)));metrics.append(metric);}sections.push(metrics);

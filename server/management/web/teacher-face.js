@@ -25,24 +25,45 @@ function openStudentFaceCapture({title, message, enrollment=false, submitLabel, 
   form.append(label);
  }
  form.append(submit);
- let ready=false,payload=null;
+ let ready=false,modelsReady=false,modelFailed=false,loadingCamera=false,saving=false;
+ let modelRequest=null,payload=null;
  const current=()=>dialog.open&&content.contains(video);
  const showStatus=text=>{if(current())status.textContent=text;};
- const open=button('打开摄像头',async()=>{
-  ready=false;payload=null;open.disabled=true;submit.disabled=true;
+ const cameraStatus=()=>showStatus(modelsReady?'摄像头已就绪，请学生本人入镜':
+  modelFailed?'识别组件加载失败，请重试打开摄像头':'摄像头已就绪，正在加载识别组件…');
+ const front=button('打开前置摄像头',()=>openCamera('user'),'secondary');
+ const rear=button('打开后置摄像头',()=>openCamera('environment'),'secondary');
+ const cameras=node('div',undefined,'toolbar');
+ cameras.append(front,rear);
+ function updateControls(){
+  front.disabled=rear.disabled=saving||loadingCamera;
+  submit.disabled=saving||loadingCamera||(!payload&&(!ready||!modelsReady));
+ }
+ function loadModels(){
+  if(modelRequest)return;
+  modelFailed=false;
+  modelRequest=FaceEngine.prepare().then(()=>{
+   modelsReady=true;
+   if(current()&&ready&&!saving)cameraStatus();
+  }).catch(()=>{
+   modelRequest=null;modelFailed=true;
+   if(current()&&!loadingCamera)showStatus('识别组件加载失败，请检查网络后重试');
+  }).finally(()=>{if(current())updateControls();});
+ }
+ async function openCamera(facingMode){
+  ready=false;payload=null;loadingCamera=true;stage.hidden=true;updateControls();
+  showStatus(facingMode==='environment'?'正在打开后置摄像头…':'正在打开前置摄像头…');
+  loadModels();
   try{
-   await FaceEngine.prepare(showStatus);
-   if(!current())return;
-   stage.hidden=false;
-   await FaceEngine.open(video);
+   await FaceEngine.open(video,facingMode);
    if(!current()){FaceEngine.stop(video);return;}
-   ready=true;showStatus('摄像头已就绪，请学生本人入镜');
-  }catch(error){if(current())stage.hidden=true;showStatus(error.message);}
-  finally{if(current()){open.disabled=false;submit.disabled=!ready;}}
- },'secondary');
+   ready=true;stage.hidden=false;cameraStatus();
+  }catch(error){showStatus(error.message);}
+  finally{if(current()){loadingCamera=false;updateControls();}}
+ }
  if(consent)consent.addEventListener('input',()=>{
   consent.setCustomValidity('');
-  if(payload){payload=null;submit.disabled=!ready;}
+  if(payload){payload=null;updateControls();}
  });
  form.addEventListener('submit',async event=>{
   event.preventDefault();
@@ -50,7 +71,7 @@ function openStudentFaceCapture({title, message, enrollment=false, submitLabel, 
   if(consent&&!consent.value.trim()){
    consent.setCustomValidity('请填写监护人授权凭证');consent.reportValidity();return;
   }
-  submit.disabled=true;open.disabled=true;
+  saving=true;updateControls();
   if(consent){consent.readOnly=true;confirmed.disabled=true;}
   try{
    if(!payload){
@@ -70,15 +91,17 @@ function openStudentFaceCapture({title, message, enrollment=false, submitLabel, 
    showStatus(error.message||'操作未完成，请重试');
   }finally{
    if(current()){
-    submit.disabled=!payload&&!ready;open.disabled=false;
+    saving=false;updateControls();
     if(consent){consent.readOnly=false;confirmed.disabled=false;}
    }
   }
  });
- capture.append(heading,node('p',message,'hint'),stage,status,open,form);
+ capture.append(heading,node('p',message,'hint'),stage,status,cameras,form);
  content.append(capture);
  if(!dialog.open)dialog.showModal();
  heading.tabIndex=-1;heading.focus();
+ // Begin downloading after the dialog has had a chance to paint.
+ requestAnimationFrame(()=>{if(current())loadModels();});
 }
 
 function openTeacherFaceCheckin(student,lesson=currentLesson?.lesson){
@@ -92,14 +115,16 @@ function openTeacherFaceCheckin(student,lesson=currentLesson?.lesson){
   await teacherLesson(lesson.id).catch(showError);
   return true;
  };
- const checkin=(prompt='请这位学生本人入镜，核验通过后完成签到并扣除本节课课时。')=>openStudentFaceCapture({
+ const defaultPrompt=lesson.annual_fee_class?'请学生本人入镜，核验通过后记录出勤。':'请这位学生本人入镜，核验通过后完成签到并扣除本节课课时。';
+ const checkin=(prompt=defaultPrompt)=>openStudentFaceCapture({
   title:'人脸签到 · '+student.name,message:prompt,submitLabel:'核验并签到',
   save:({ref,model_version,descriptors})=>api(endpoint+'/face-checkin',{
    event_ref:ref,student_id:student.student_id,model_version,descriptors
   }),
   complete:async result=>{
    $('device-dialog').close();
-   notify('人脸签到成功：'+result.student_name+'，剩余 '+teacherLessonHours(result.balance_units));
+   const receipt=lesson.annual_fee_class?'，已记录出勤':'，剩余 '+teacherLessonHours(result.balance_units);
+   notify('人脸签到成功：'+result.student_name+receipt);
    await teacherLesson(lesson.id).catch(()=>notify('签到已完成，请刷新名单查看结果'));
   },
   handleError:async error=>{
@@ -129,4 +154,27 @@ function openTeacherFaceCheckin(student,lesson=currentLesson?.lesson){
  });
  if(student.face_registered===false)enroll();
  else checkin();
+}
+
+function openTeacherRosterFace(student,onRegistered){
+ if(!webFaceEnabled())return notify('人脸录入暂未开放');
+ function finish(message){
+  $('device-dialog').close();
+  notify(message);
+  onRegistered();
+ }
+ openStudentFaceCapture({
+  title:'录入人脸 · '+student.name,
+  message:student.class_name+' · 学号 '+student.external_ref+'。核验学生本人及监护人授权后，可为今后的签到保存人脸档案。',
+  enrollment:true,submitLabel:'采集并保存',
+  save:({ref,...payload})=>api('/v1/teacher/students/'+encodeURIComponent(student.student_id)+'/face-profile',{
+   ...payload,class_id:student.class_id,command_ref:ref
+  },'PUT'),
+  complete:()=>finish(student.name+' 的人脸档案已保存'),
+  handleError:error=>{
+   if(error.code!=='face_profile_exists')return false;
+   finish(student.name+' 已有人脸档案');
+   return true;
+  },
+ });
 }

@@ -1,11 +1,10 @@
 """Real PostgreSQL tests for unified runtime transactions and HTTP scopes."""
 from tests.postgres_fixture import loopback_conninfo
-from base64 import urlsafe_b64encode
 from concurrent.futures import ThreadPoolExecutor
 import importlib.util
+from datetime import datetime
 import json
 from pathlib import Path
-from secrets import token_bytes
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -15,17 +14,18 @@ from psycopg import sql
 from psycopg.conninfo import make_conninfo
 from psycopg.rows import dict_row
 
-from business.security import new_token, password_hash, token_digest, verify_password
+from business.security import password_hash, token_digest, verify_password
 from business.store import Problem
 from management import runtime_schema
 from management.runtime_service import RuntimeStore
-from tests.runtime_permission_checks import PermissionAlignmentChecks
+from tests.runtime_permission_checks import ADMIN as ORGANIZATION_ADMIN_TOKEN, PermissionAlignmentChecks
 
 
-USER_TOKEN = new_token('user')
-OTHER_USER_TOKEN = new_token('user')
-ADMIN_TOKEN = new_token('user')
-DEVICE_TOKEN = new_token('device')
+USER_TOKEN = 'wxu_' + 'u' * 43
+OTHER_USER_TOKEN = 'wxu_' + 'v' * 43
+ADMIN_TOKEN = 'wxu_' + 'a' * 43
+ENROLLMENT_TOKEN = 'wxu_' + 'n' * 43
+DEVICE_TOKEN = 'wxd_' + 'd' * 43
 
 
 def checkin(ref='offline-1'):
@@ -38,7 +38,7 @@ def correction(ref='teacher-1'):
     return dict(student_id='student-a', reason='虚构测试原因', event_ref=ref, expected_revision=0)
 
 
-FACE_KEY = urlsafe_b64encode(token_bytes(32)).decode('ascii')
+FACE_KEY = 'AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8='
 
 
 def face_frames(position=0):
@@ -186,6 +186,92 @@ class RuntimeBusinessTests(PermissionAlignmentChecks, unittest.TestCase):
         self.assertEqual(2, self.read('SELECT count(*) AS n FROM balance_ledger')['n'])
 
 
+    def test_account_admin_migration_preserves_existing_access(self):
+        with psycopg.connect(self.conninfo) as db:
+            db.execute("""ALTER TABLE organization_staff_access DROP CONSTRAINT organization_staff_access_role_check;
+                ALTER TABLE organization_staff_access ADD CONSTRAINT organization_staff_access_role_check
+                    CHECK (role IN ('owner','campus_admin','performance_reviewer'));
+                INSERT INTO organization_staff_access VALUES('org-fiction','admin-a','owner',NULL);
+                DELETE FROM schema_migrations WHERE version='runtime-account-admin-v1'""")
+            self.assertEqual('schema_incomplete', runtime_schema.runtime_readiness(db)['status'])
+            runtime_schema.upgrade_staff_schema(db)
+            runtime_schema.upgrade_staff_schema(db)
+            self.assertEqual('ready', runtime_schema.runtime_readiness(db)['status'])
+            db.execute("INSERT INTO organization_staff_access VALUES('org-fiction','teacher-a','account_admin',NULL)")
+        self.assertEqual(['owner'], self.store.me(ADMIN_TOKEN)['roles'])
+        self.assertEqual(['account_admin', 'admin', 'teacher'], self.store.me(USER_TOKEN)['roles'])
+
+    def test_owner_is_read_only_and_administrator_can_manage_roles_and_business(self):
+        from fastapi.testclient import TestClient
+        from management.runtime_api import create_app
+
+        password = 'fictional-organization-admin-password'
+        with psycopg.connect(self.conninfo, row_factory=dict_row) as db:
+            manager_id = self.provision_management_fixture(db, password)
+        client = TestClient(create_app(self.conninfo, lambda: 1000, allow_test_client=True))
+        owner = {'Authorization': 'Bearer ' + ADMIN_TOKEN}
+        teacher = {'Authorization': 'Bearer ' + USER_TOKEN}
+        admin = {'Authorization': 'Bearer ' + ORGANIZATION_ADMIN_TOKEN}
+        self.assertEqual(['owner'], client.get('/v1/me', headers=owner).json()['roles'])
+        self.assertEqual(['account_admin', 'admin'], client.get('/v1/me', headers=admin).json()['roles'])
+        for path in ('/v1/admin/accounts', '/v1/admin/campuses', '/v1/admin/students',
+                     '/v1/admin/classes', '/v1/admin/reports/weekly', '/v1/admin/reports/monthly',
+                     '/v1/admin/report-runs?kind=weekly&period_start=1969-12-29',
+                     '/v1/owner/staff-access', '/v1/owner/access-audit', '/v1/fee-reviews',
+                     '/v1/balance-adjustment-requests', '/v1/course-fee-proposals'):
+            self.assertEqual(200, client.get(path, headers=owner).status_code, path)
+        self.assertFalse(any(item['editable'] for item in
+                             client.get('/v1/admin/accounts', headers=owner).json()['items']))
+        self.assertEqual(403, client.get('/v1/admin/staff-access', headers=teacher).status_code)
+        campus_data = {'name': '虚构新校区'}
+        self.assertEqual(403, client.post('/v1/admin/campuses', headers=owner, json=campus_data).status_code)
+        campus = client.post('/v1/admin/campuses', headers=admin, json=campus_data)
+        self.assertEqual(201, campus.status_code, campus.text)
+        campus_id = campus.json()['id']
+        account_data = self.account_data('manager-teacher', login='managed.teacher',
+                                         password=password, campus_id=campus_id)
+        self.assertEqual(403, client.post('/v1/admin/accounts', headers=owner, json=account_data).status_code)
+        account = client.post('/v1/admin/accounts', headers=admin, json=account_data)
+        self.assertEqual(201, account.status_code, account.text)
+        user_id = account.json()['user_id']
+        profile_path = '/v1/admin/accounts/' + user_id + '/profile'
+        profile = dict(login='renamed.teacher', display_name='虚构更新姓名', reason='核对实名',
+                       expected_version=0, command_ref='manager-profile')
+        self.assertEqual(403, client.put(profile_path, headers=owner, json=profile).status_code)
+        managed_login = self.store.login('', 'managed.teacher', password, 'managed-teacher')['access_token']
+        changed = client.put(profile_path, headers=admin, json=profile)
+        self.assertEqual(200, changed.status_code, changed.text)
+        self.assertEqual((1, 1), (changed.json()['version'], changed.json()['sessions_revoked']))
+        self.assertTrue(client.put(profile_path, headers=admin, json=profile).json()['duplicate'])
+        self.assert_problem(401, 'unauthorized', self.store.me, managed_login)
+
+        grant = dict(login='renamed.teacher', user_id=user_id, role='campus_admin',
+                     campus_id=campus_id, reason='虚构授权')
+        for path in ('/v1/admin/staff-access', '/v1/owner/staff-access'):
+            self.assertEqual(403, client.put(path, headers=owner, json=grant).status_code)
+        self.assertEqual(200, client.put('/v1/admin/staff-access', headers=admin, json=grant).status_code)
+        handoff = dict(login='organization-admin', user_id=manager_id, role=None,
+                       campus_id=None, reason='虚构交接')
+        self.assertEqual('last_administrator', client.put('/v1/admin/staff-access', headers=admin,
+                                                        json=handoff).json()['error']['code'])
+        status_path = '/v1/admin/accounts/' + manager_id + '/status'
+        self.assertEqual('last_administrator', client.put(status_path, headers=admin, json=
+                         self.account_status_data('disable-last')).json()['error']['code'])
+        peer = client.put('/v1/admin/staff-access', headers=admin, json=dict(
+            login='another.admin', role='account_admin', campus_id=None, display_name='虚构接班人',
+            password=password, reason='虚构新增管理员'))
+        self.assertEqual(200, peer.status_code, peer.text)
+        owner_role = dict(login='fiction-admin-a', role='account_admin', campus_id=None, reason='虚构越权')
+        self.assertEqual(409, client.put('/v1/admin/staff-access', headers=admin, json=owner_role).status_code)
+        balance = dict(units=12, reason='虚构余额核对', expected_revision=1, command_ref='admin-balances')
+        balance_path = '/v1/owner/students/student-a/balance'
+        self.assertEqual(403, client.put(balance_path, headers=owner, json=balance).status_code)
+        self.assertEqual(200, client.put(balance_path, headers=admin, json=balance).status_code)
+        self.assertEqual(200, client.put('/v1/admin/staff-access', headers=admin, json=handoff).status_code)
+        self.assertEqual(401, client.get('/v1/me', headers=admin).status_code)
+        peer_login = self.store.login('', 'another.admin', password, 'test-peer-admin')['access_token']
+        self.assertIn('account_admin', self.store.me(peer_login)['roles'])
+
     def test_teacher_campus_login_and_substitute_fees(self):
         campus = self.store.admin_create_campus(ADMIN_TOKEN, '虚构北校区')
         password = 'fictional-password-for-fee-test'
@@ -239,22 +325,19 @@ class RuntimeBusinessTests(PermissionAlignmentChecks, unittest.TestCase):
         self.assertEqual([], self.store.admin_devices(USER_TOKEN)['items'])
 
     def test_campus_permissions_and_monthly_review_are_isolated(self):
-        from management.runtime_permissions import provision_first_owner
         north = self.store.admin_create_campus(ADMIN_TOKEN, '虚构北校区')['id']
         south = self.store.admin_create_campus(ADMIN_TOKEN, '虚构南校区')['id']
         password = 'fictional-staff-test-password'
         with psycopg.connect(self.conninfo, row_factory=dict_row) as connection:
-            connection.execute("INSERT INTO user_credentials VALUES('org-fiction','admin-a',%s,1)",
-                               (password_hash(password),))
-            provision_first_owner(connection, 'fiction', 'fiction-admin-a')
+            self.provision_management_fixture(connection, password)
             connection.execute("UPDATE lessons SET ends_at=5500 WHERE id='lesson-a'")
         self.assertIn('owner', self.store.me(ADMIN_TOKEN)['roles'])
         for class_id, campus_id in (('class-a', north), ('class-b', south)):
-            self.store.assign_class_campus(ADMIN_TOKEN, class_id, {
+            self.store.assign_class_campus(ORGANIZATION_ADMIN_TOKEN, class_id, {
                 'campus_id': campus_id, 'include_history': True, 'reason': '虚构校区归属'})
         for login, role, campus_id in (('north-admin', 'campus_admin', north),
                                        ('fee-reviewer', 'performance_reviewer', None)):
-            self.store.set_staff_access(ADMIN_TOKEN, {'login': login, 'role': role, 'campus_id': campus_id,
+            self.store.set_staff_access(ORGANIZATION_ADMIN_TOKEN, {'login': login, 'role': role, 'campus_id': campus_id,
                 'display_name': login, 'password': password, 'reason': '虚构授权'})
         admin = self.store.login('', 'north-admin', password, 'test-staff')['access_token']
         reviewer = self.store.login('', 'fee-reviewer', password, 'test-staff')['access_token']
@@ -271,8 +354,8 @@ class RuntimeBusinessTests(PermissionAlignmentChecks, unittest.TestCase):
         self.assert_problem(403, 'admin_required', self.store.admin_set_course_teaching_fee, admin, 'course-a', rate)
         proposal = self.store.submit_course_fee_proposal(admin, 'course-a', rate)
         approval = {'action': 'approved', 'reason': '虚构批准'}
-        self.assert_problem(403, 'owner_required', self.store.decide_course_fee_proposal, reviewer, proposal['id'], approval)
-        self.assertEqual('approved', self.store.decide_course_fee_proposal(ADMIN_TOKEN, proposal['id'], approval)['status'])
+        self.assert_problem(403, 'account_admin_required', self.store.decide_course_fee_proposal, reviewer, proposal['id'], approval)
+        self.assertEqual('approved', self.store.decide_course_fee_proposal(ORGANIZATION_ADMIN_TOKEN, proposal['id'], approval)['status'])
         self.assertEqual(600, next(row for row in self.store.admin_courses(admin)['items']
                                    if row['id'] == 'course-a')['teaching_fee_cents'])
         self.store.teacher_correction(USER_TOKEN, 'lesson-a', 'makeup', correction('historical-review-attendance'))
@@ -303,7 +386,7 @@ class RuntimeBusinessTests(PermissionAlignmentChecks, unittest.TestCase):
         self.assertEqual('approved', self.store.decide_fee_review(reviewer, submitted['id'], approve)['status'])
         settle = {'action': 'settled', 'expected_version': 2, 'reason': '虚构结算'}
         self.assert_problem(403, 'review_role_required', self.store.decide_fee_review, reviewer, submitted['id'], settle)
-        self.assertEqual('settled', self.store.decide_fee_review(ADMIN_TOKEN, submitted['id'], settle)['status'])
+        self.assertEqual('settled', self.store.decide_fee_review(ORGANIZATION_ADMIN_TOKEN, submitted['id'], settle)['status'])
         self.assertEqual(snapshot, self.store.fee_reviews(ADMIN_TOKEN)['items'][0]['snapshot'])
 
     def test_course_teaching_fee_changes_only_apply_to_later_lessons(self):
@@ -824,7 +907,7 @@ class RuntimeBusinessTests(PermissionAlignmentChecks, unittest.TestCase):
             json=self.report_data('http-bad-kind', 'daily', '1970-01'), headers=admin).status_code)
         self.assertEqual(422, client.post('/v1/admin/report-runs',
             json=self.report_data('http-bad-week', period='1970-01-01'), headers=admin).status_code)
-        other_token = new_token('user')
+        other_token = 'wxu_' + 'o' * 43
         with psycopg.connect(self.conninfo) as connection:
             connection.execute("""INSERT INTO organizations VALUES('org-other','other',1);
                 INSERT INTO users VALUES('admin-other','org-other','fiction-admin-other','虚构其他管理员',TRUE,1,FALSE);
@@ -840,12 +923,25 @@ class RuntimeBusinessTests(PermissionAlignmentChecks, unittest.TestCase):
     def enrollment_data(command='enrollment-command', source='enrollment-source', **changes):
         data = dict(class_id='class-a', name='虚构新生', external_ref='fiction-new',
                     opening_units=12, occurred_at=100, source_ref=source,
-                    reason='虚构新生入班', command_ref=command)
+                    reason='虚构新生入班', command_ref=command, grade='五年级', contact='010-00000000')
         data.update(changes)
         return data
 
+    def enrollment_fixture(self):
+        with psycopg.connect(self.conninfo) as db:
+            db.execute("""INSERT INTO campuses VALUES('enrollment-campus','org-fiction','虚构纳新校区');
+                UPDATE classes SET campus_id='enrollment-campus' WHERE id='class-a';
+                INSERT INTO teacher_campuses VALUES('org-fiction','teacher-a','enrollment-campus');
+                INSERT INTO users VALUES('enrollment-admin','org-fiction','enrollment-admin','虚构校区管理员',TRUE,1,FALSE);
+                INSERT INTO organization_staff_access VALUES('org-fiction','enrollment-admin','campus_admin','enrollment-campus');
+            """)
+            db.execute("""INSERT INTO auth_sessions VALUES
+                ('enrollment-session','org-fiction','enrollment-admin',%s,1,100000,NULL)""",
+                (token_digest(ENROLLMENT_TOKEN),))
+        return self.enrollment_data(recommended_teacher_id='teacher-a', trial_teacher_id='teacher-a')
+
     def test_admin_enrollment_commits_student_opening_ledger_and_monthly_record(self):
-        result = self.store.admin_create_student(ADMIN_TOKEN, self.enrollment_data())
+        result = self.store.admin_create_student(ENROLLMENT_TOKEN, self.enrollment_fixture())
         self.assertEqual((False, 12, 12, 1, '虚构甲班', False),
                          tuple(result[key] for key in ('duplicate', 'opening_units', 'balance_units',
                                'balance_revision', 'class_name', 'lesson_rosters_changed')))
@@ -860,7 +956,7 @@ class RuntimeBusinessTests(PermissionAlignmentChecks, unittest.TestCase):
             (result['student_id'],)).values()))
         ledger = self.read("SELECT kind,previous_units,units_delta,units,revision,actor_type,actor_id FROM balance_ledger WHERE id=%s",
                            (result['ledger_id'],))
-        self.assertEqual(('opening', 0, 12, 12, 1, 'user', 'admin-a'), tuple(ledger.values()))
+        self.assertEqual(('opening', 0, 12, 12, 1, 'user', 'enrollment-admin'), tuple(ledger.values()))
         self.assertEqual(1, self.read("SELECT count(*) AS n FROM enrollment_records WHERE student_id=%s",
                                       (result['student_id'],))['n'])
         self.assertEqual(0, self.read("SELECT count(*) AS n FROM lesson_students WHERE student_id=%s",
@@ -870,9 +966,9 @@ class RuntimeBusinessTests(PermissionAlignmentChecks, unittest.TestCase):
         self.assertEqual('虚构新生', report['enrollments'][0]['student_name'])
 
     def test_admin_enrollment_concurrent_retry_and_unique_conflicts(self):
-        data = self.enrollment_data()
+        data = self.enrollment_fixture()
         with ThreadPoolExecutor(max_workers=2) as pool:
-            results = list(pool.map(lambda _: self.store.admin_create_student(ADMIN_TOKEN, data), range(2)))
+            results = list(pool.map(lambda _: self.store.admin_create_student(ENROLLMENT_TOKEN, data), range(2)))
         self.assertEqual(1, sum(not result['duplicate'] for result in results))
         self.assertEqual(1, sum(result['duplicate'] for result in results))
         self.assertEqual(results[0]['student_id'], results[1]['student_id'])
@@ -880,31 +976,32 @@ class RuntimeBusinessTests(PermissionAlignmentChecks, unittest.TestCase):
         self.assertEqual(1, self.read('SELECT count(*) AS n FROM enrollment_records')['n'])
         self.assertEqual(3, self.read('SELECT count(*) AS n FROM balance_ledger')['n'])
         self.assert_problem(409, 'idempotency_conflict', self.store.admin_create_student,
-                            ADMIN_TOKEN, self.enrollment_data(opening_units=13))
+                            ENROLLMENT_TOKEN, dict(data, opening_units=13))
         self.assert_problem(409, 'external_ref_conflict', self.store.admin_create_student,
-                            ADMIN_TOKEN, self.enrollment_data(command='other-command', source='other-source'))
+                            ENROLLMENT_TOKEN, dict(data, command_ref='other-command', source_ref='other-source'))
         self.assert_problem(409, 'source_ref_conflict', self.store.admin_create_student,
-                            ADMIN_TOKEN, self.enrollment_data(command='third-command', external_ref='fiction-third'))
+                            ENROLLMENT_TOKEN, dict(data, command_ref='third-command', external_ref='fiction-third'))
         self.assertEqual(3, self.read('SELECT count(*) AS n FROM students')['n'])
 
     def test_admin_enrollment_scope_validation_and_rollback(self):
-        self.assert_problem(403, 'admin_required', self.store.admin_create_student,
+        data = self.enrollment_fixture()
+        self.assert_problem(403, 'campus_admin_required', self.store.admin_create_student,
                             USER_TOKEN, self.enrollment_data())
-        self.assert_problem(403, 'admin_required', self.store.admin_create_student,
-                            DEVICE_TOKEN, self.enrollment_data())
+        self.assert_problem(403, 'campus_admin_required', self.store.admin_create_student, ADMIN_TOKEN, data)
+        self.assert_problem(403, 'campus_admin_required', self.store.admin_create_student, DEVICE_TOKEN, data)
         self.assert_problem(404, 'class_missing', self.store.admin_create_student,
-                            ADMIN_TOKEN, self.enrollment_data(class_id='missing'))
+                            ENROLLMENT_TOKEN, dict(data, class_id='missing'))
         self.assert_problem(422, 'invalid_student', self.store.admin_create_student,
-                            ADMIN_TOKEN, self.enrollment_data(name='   '))
+                            ENROLLMENT_TOKEN, dict(data, name='   '))
         self.assert_problem(422, 'invalid_source_ref', self.store.admin_create_student,
-                            ADMIN_TOKEN, self.enrollment_data(source='   '))
+                            ENROLLMENT_TOKEN, dict(data, source_ref='   '))
         self.assert_problem(409, 'enrollment_clock', self.store.admin_create_student,
-                            ADMIN_TOKEN, self.enrollment_data(occurred_at=1121))
+                            ENROLLMENT_TOKEN, dict(data, occurred_at=1121))
         self.assert_problem(409, 'external_ref_conflict', self.store.admin_create_student,
-                            ADMIN_TOKEN, self.enrollment_data(external_ref='fiction-a'))
+                            ENROLLMENT_TOKEN, dict(data, external_ref='fiction-a'))
         with patch.object(self.store, '_audit', side_effect=RuntimeError('deliberate')):
             with self.assertRaisesRegex(RuntimeError, 'deliberate'):
-                self.store.admin_create_student(ADMIN_TOKEN, self.enrollment_data())
+                self.store.admin_create_student(ENROLLMENT_TOKEN, data)
         self.assertEqual(2, self.read('SELECT count(*) AS n FROM students')['n'])
         self.assertEqual(2, self.read('SELECT count(*) AS n FROM student_balances')['n'])
         self.assertEqual(2, self.read('SELECT count(*) AS n FROM balance_ledger')['n'])
@@ -915,14 +1012,15 @@ class RuntimeBusinessTests(PermissionAlignmentChecks, unittest.TestCase):
         from fastapi.testclient import TestClient
         from management.runtime_api import create_app
         client = TestClient(create_app(self.conninfo, lambda: 1000, allow_test_client=True))
-        admin = {'Authorization': 'Bearer ' + ADMIN_TOKEN}
+        data = self.enrollment_fixture()
+        admin = {'Authorization': 'Bearer ' + ENROLLMENT_TOKEN}
         teacher = {'Authorization': 'Bearer ' + USER_TOKEN}
         device = {'Authorization': 'Bearer ' + DEVICE_TOKEN}
-        created = client.post('/v1/admin/students', headers=admin, json=self.enrollment_data())
+        created = client.post('/v1/admin/students', headers=admin, json=data)
         self.assertEqual(201, created.status_code, created.text)
         self.assertEqual(('虚构新生', 12, 1), tuple(created.json()[key] for key in (
             'name', 'balance_units', 'balance_revision')))
-        duplicate = client.post('/v1/admin/students', headers=admin, json=self.enrollment_data())
+        duplicate = client.post('/v1/admin/students', headers=admin, json=data)
         self.assertEqual(200, duplicate.status_code, duplicate.text)
         self.assertTrue(duplicate.json()['duplicate'])
         self.assertEqual(created.json()['student_id'], duplicate.json()['student_id'])
@@ -936,14 +1034,53 @@ class RuntimeBusinessTests(PermissionAlignmentChecks, unittest.TestCase):
         self.assertEqual(422, client.post('/v1/admin/students', headers=admin,
                                          json=self.enrollment_data(command='extra', unexpected=True)).status_code)
         self.assertEqual(404, client.post('/v1/admin/students', headers=admin,
-                                         json=self.enrollment_data(command='missing-class', class_id='missing')).status_code)
+                                         json=dict(data, command_ref='missing-class', class_id='missing')).status_code)
         self.assertEqual(409, client.post('/v1/admin/students', headers=admin,
-                                         json=self.enrollment_data(command='same-external', source='new-source')).status_code)
+                                         json=dict(data, command_ref='same-external', source_ref='new-source')).status_code)
         self.assertEqual(200, client.get('/admin-enrollment.js').status_code)
         self.assertEqual(3, self.read('SELECT count(*) AS n FROM students')['n'])
 
+    def test_reviewer_registration_requires_campus_and_preserves_actor_and_scope(self):
+        from fastapi.testclient import TestClient
+        from management.runtime_api import create_app
+
+        north, south, campus_admin, _, reviewer = self.permission_fixture()
+        client = TestClient(create_app(self.conninfo, lambda: 1000, allow_test_client=True))
+        reviewer_headers = {'Authorization':'Bearer ' + reviewer}
+        admin_headers = {'Authorization':'Bearer ' + campus_admin}
+        reviewer_id = self.read("SELECT id FROM users WHERE login='fee-reviewer'")['id']
+        path = '/v1/workbench/registration-options?kind=renewal'
+        self.assertEqual(403, client.get(path, headers=admin_headers).status_code)
+        self.assertEqual(403, client.get('/v1/admin/students', headers=reviewer_headers).status_code)
+        self.assertEqual({north,south}, {item['id'] for item in client.get(path, headers=reviewer_headers).json()['campuses']})
+        options = client.get(path+'&campus_id='+north, headers=reviewer_headers)
+        self.assertEqual(200, options.status_code, options.text)
+        self.assertEqual(['class-a'], [item['id'] for item in options.json()['classes']])
+        self.assertEqual(['student-a'], [item['id'] for item in options.json()['students']])
+        self.assertEqual(['teacher-a'], [item['id'] for item in options.json()['teachers']])
+        enrollment = self.enrollment_data(recommended_teacher_id='teacher-a',trial_teacher_id='teacher-a')
+        self.assertEqual(422, client.post('/v1/admin/students',headers=reviewer_headers,json=enrollment).status_code)
+        wrong = client.post('/v1/admin/students',headers=reviewer_headers,json=dict(enrollment,campus_id=south))
+        self.assertEqual(404, wrong.status_code, wrong.text)
+        created = client.post('/v1/admin/students',headers=reviewer_headers,json=dict(enrollment,campus_id=north))
+        self.assertEqual(201, created.status_code, created.text)
+        self.assertEqual(reviewer_id, self.read('SELECT actor_id FROM enrollment_records WHERE id=%s',
+                                               (created.json()['enrollment_id'],))['actor_id'])
+        data = self.renewal_data(student_id=created.json()['student_id'])
+        self.assertEqual(422, client.post('/v1/admin/renewals',headers=reviewer_headers,json=data).status_code)
+        self.assertEqual(404, client.post('/v1/admin/renewals',headers=reviewer_headers,
+                                          json=dict(data,campus_id=south)).status_code)
+        renewed = client.post('/v1/admin/renewals',headers=reviewer_headers,json=dict(data,campus_id=north))
+        self.assertEqual(201, renewed.status_code, renewed.text)
+        self.assertEqual(32, renewed.json()['balance_units'])
+        self.assertEqual((reviewer_id,north), tuple(self.read('SELECT actor_id,campus_id FROM renewal_records WHERE id=%s',
+                                                              (renewed.json()['renewal_id'],)).values()))
+        retry = client.post('/v1/admin/renewals',headers=reviewer_headers,json=dict(data,campus_id=north))
+        self.assertEqual(200, retry.status_code, retry.text)
+        self.assertTrue(retry.json()['duplicate'])
+
     def test_admin_future_roster_preview_and_sync_preserve_charge_rules_and_history(self):
-        created = self.store.admin_create_student(ADMIN_TOKEN, self.enrollment_data())
+        created = self.store.admin_create_student(ENROLLMENT_TOKEN, self.enrollment_fixture())
         student_id = created['student_id']
         with psycopg.connect(self.conninfo) as connection:
             connection.execute("""
@@ -1120,7 +1257,7 @@ class RuntimeBusinessTests(PermissionAlignmentChecks, unittest.TestCase):
         return {'charge_units': units, 'expected_revision': revision, 'command_ref': command}
 
     def test_admin_charge_rule_resolves_empty_and_mixed_then_roster_sync_uses_rule(self):
-        created = self.store.admin_create_student(ADMIN_TOKEN, self.enrollment_data())
+        created = self.store.admin_create_student(ENROLLMENT_TOKEN, self.enrollment_fixture())
         student_id = created['student_id']
         with psycopg.connect(self.conninfo) as connection:
             connection.execute("""
@@ -1421,7 +1558,7 @@ class RuntimeBusinessTests(PermissionAlignmentChecks, unittest.TestCase):
     def renewal_data(command='renewal-command', source='renewal-source', **changes):
         data = dict(student_id='student-a', course_id='course-a', units_added=20,
                     amount_cents=256000, unit_price_cents=12800, occurred_at=100,
-                    source_ref=source, reason='虚构续费入账', command_ref=command)
+                    source_ref=source, reason='虚构续费入账', command_ref=command, followup_teacher_id='teacher-a')
         data.update(changes)
         return data
 
@@ -1586,26 +1723,48 @@ class RuntimeBusinessTests(PermissionAlignmentChecks, unittest.TestCase):
         self.assertEqual(2, self.read('SELECT count(*) AS n FROM balance_ledger')['n'])
         self.assertEqual('leave', self.read("SELECT status FROM attendance_records WHERE lesson_id='lesson-a'")['status'])
 
+    def test_lesson_roster_and_leave_work_before_opening_balance_is_reviewed(self):
+        with psycopg.connect(self.conninfo) as db:
+            db.execute("""INSERT INTO students(id,org_id,name,external_ref,active)
+                VALUES('student-pending','org-fiction','Fiction pending','pending',TRUE);
+                INSERT INTO student_class_enrollments VALUES('enrollment-pending','org-fiction',
+                    'student-pending','class-a',0,NULL,0);
+                INSERT INTO lesson_students VALUES('org-fiction','class-a','lesson-a','student-pending',TRUE,1);
+                INSERT INTO attendance_records VALUES('org-fiction','lesson-a','student-pending','missing',0,NULL,1)""")
+        for details in (self.store.teacher_lesson(USER_TOKEN, 'lesson-a'),
+                        self.store.admin_lesson(ADMIN_TOKEN, 'lesson-a')):
+            self.assertEqual(2, len(details['students']))
+            pending = next(student for student in details['students'] if student['student_id'] == 'student-pending')
+            self.assertEqual((True, 'missing', None),
+                             tuple(pending[key] for key in ('expected', 'status', 'balance_units')))
+        makeup = dict(correction('unreviewed-makeup'), student_id='student-pending')
+        self.assert_problem(409, 'balance_unreviewed', self.store.teacher_correction,
+                            USER_TOKEN, 'lesson-a', 'makeup', makeup)
+        self.assertEqual(0, self.read('SELECT count(*) AS n FROM attendance_events')['n'])
+        leave = self.store.teacher_correction(USER_TOKEN, 'lesson-a', 'leave',
+                                              dict(correction(), student_id='student-pending'))
+        self.assertEqual(('leave', None, None),
+                         (leave['status'], leave['balance_units'], leave['balance_revision']))
+        self.assertEqual(2, self.read('SELECT count(*) AS n FROM balance_ledger')['n'])
+
     def test_teacher_cannot_read_or_change_another_teachers_lesson(self):
         self.assert_problem(403, 'lesson_scope', self.store.teacher_lesson, USER_TOKEN, 'lesson-b')
         self.assert_problem(403, 'lesson_scope', self.store.teacher_correction,
                             USER_TOKEN, 'lesson-b', 'makeup', dict(correction(), student_id='student-b'))
-        self.assert_problem(403, 'owner_required', self.store.owner_adjust_balance,
+        self.assert_problem(403, 'account_admin_required', self.store.owner_adjust_balance,
                             USER_TOKEN, 'student-b', dict(units=8, reason='虚构越权', expected_revision=1, command_ref='balance-outside'))
         self.assertEqual(0, self.read('SELECT count(*) AS n FROM attendance_events')['n'])
 
-    def test_owner_balance_adjustment_is_optimistic_and_idempotent(self):
-        from management.runtime_permissions import provision_first_owner
+    def test_administrator_balance_adjustment_is_optimistic_and_idempotent(self):
         with psycopg.connect(self.conninfo, row_factory=dict_row) as db:
-            db.execute("INSERT INTO user_credentials VALUES('org-fiction','admin-a',%s,1)", (password_hash('Fiction owner balance password!'),))
-            provision_first_owner(db, 'fiction', 'fiction-admin-a')
+            self.provision_management_fixture(db)
         data = dict(units=12, reason='虚构余额校正', expected_revision=1, command_ref='balance-1')
-        result = self.store.owner_adjust_balance(ADMIN_TOKEN, 'student-a', data)
+        result = self.store.owner_adjust_balance(ORGANIZATION_ADMIN_TOKEN, 'student-a', data)
         self.assertEqual((12, 2, False), (result['units'], result['revision'], result['duplicate']))
-        duplicate = self.store.owner_adjust_balance(ADMIN_TOKEN, 'student-a', data)
+        duplicate = self.store.owner_adjust_balance(ORGANIZATION_ADMIN_TOKEN, 'student-a', data)
         self.assertTrue(duplicate['duplicate'])
         self.assert_problem(409, 'balance_changed', self.store.owner_adjust_balance,
-                            ADMIN_TOKEN, 'student-a', dict(data, command_ref='balance-stale'))
+                            ORGANIZATION_ADMIN_TOKEN, 'student-a', dict(data, command_ref='balance-stale'))
         self.assertEqual(12, self.read("SELECT units FROM student_balances WHERE student_id='student-a'")['units'])
         self.assertEqual(3, self.read('SELECT count(*) AS n FROM balance_ledger')['n'])
 
@@ -1678,6 +1837,51 @@ class RuntimeBusinessTests(PermissionAlignmentChecks, unittest.TestCase):
         self.assertEqual(2, self.read('SELECT count(*) AS n FROM devices')['n'])
         receipt = self.read("SELECT response FROM api_commands WHERE command_ref='enroll-duplicate'")
         self.assertNotIn('activation_code', receipt['response'])
+
+    def test_tablet_campus_enrollment_follows_new_classes_and_scopes_all_tablet_operations(self):
+        from fastapi.testclient import TestClient
+        from management.runtime_api import create_app
+        north, south, campus_admin, other_campus_admin, _ = self.permission_fixture()
+        self.store.face_key = FACE_KEY
+        self.store.admin_face_profile(ORGANIZATION_ADMIN_TOKEN, 'student-a', face_profile())
+        self.store.admin_face_profile(ORGANIZATION_ADMIN_TOKEN, 'student-b', face_profile('outside-face'))
+        client = TestClient(create_app(self.conninfo, lambda: 1000, allow_test_client=True))
+        headers = {'Authorization': 'Bearer ' + campus_admin}
+        route = '/v1/admin/devices'
+        data = {'campus_id': north, 'command_ref': 'campus-device'}
+        self.assertEqual(404, client.post(route, headers=headers, json=dict(data, campus_id=south)).status_code)
+        self.assertEqual(422, client.post(route, headers=headers, json=dict(data, class_ids=['class-a'])).status_code)
+        issued = client.post(route, headers=headers, json=data)
+        self.assertEqual(201, issued.status_code, issued.text)
+        result = issued.json()
+        self.assertEqual('虚构北校区签到平板', result['name'])
+        self.assertTrue(result['campus_wide'])
+        token = self.store.activate_tablet(result['activation_code'])['access_token']
+        self.assertEqual(['class-a'], [row['id'] for row in self.store.tablet_bootstrap(token)['classes']])
+        self.assertEqual(['student-a'], [row['student_id'] for row in self.store.tablet_face_profiles(token)['items']])
+        denied = dict(checkin('outside-campus'), lesson_id='lesson-b', student_id='student-b')
+        self.assert_problem(403, 'checkin_scope', self.store.tablet_checkin, token, denied)
+        self.assert_problem(403, 'checkin_scope', self.store.tablet_resolve_checkin, token, denied)
+
+        with psycopg.connect(self.conninfo) as db:
+            db.execute("INSERT INTO classes(id,org_id,name,course_id,created_at,campus_id) VALUES('class-new','org-fiction','虚构新班','course-a',1000,%s)",
+                       (north,))
+            db.execute("""INSERT INTO lessons(id,org_id,class_id,starts_at,ends_at,state,created_at,campus_id)
+                VALUES('lesson-new','org-fiction','class-new',1100,1200,'scheduled',1000,%s),
+                      ('lesson-outside-campus','org-fiction','class-a',1300,1400,'scheduled',1000,%s)""", (north, south))
+        bootstrap = self.store.tablet_bootstrap(token)
+        self.assertEqual({'class-a', 'class-new'}, {row['id'] for row in bootstrap['classes']})
+        self.assertEqual(['lesson-a', 'lesson-new'], [row['id'] for row in bootstrap['lessons']])
+        self.assertEqual(['class-a'], [row['id'] for row in self.store.tablet_bootstrap(DEVICE_TOKEN)['classes']])
+        self.assertEqual('arrived', self.store.tablet_checkin(token, checkin('campus-checkin'))['status'])
+        self.assertNotIn(result['device_id'], {row['id'] for row in self.store.admin_devices(other_campus_admin)['items']})
+
+    def test_tablet_can_open_at_a_campus_without_classes(self):
+        campus = self.store.admin_create_campus(ADMIN_TOKEN, '虚构未排课校区')['id']
+        issued = self.store.admin_create_device(ADMIN_TOKEN, dict(campus_id=campus, command_ref='empty-campus'))
+        token = self.store.activate_tablet(issued['activation_code'])['access_token']
+        snapshot = self.store.tablet_bootstrap(token)
+        self.assertEqual(([], []), (snapshot['classes'], snapshot['lessons']))
 
     def test_reissue_revokes_old_token_and_preserves_authorized_classes(self):
         data = {'command_ref': 'reissue-service'}
@@ -1878,6 +2082,26 @@ class RuntimeBusinessTests(PermissionAlignmentChecks, unittest.TestCase):
                                         json=dict(update, command_ref='teacher-course-edit')).status_code)
         self.assertEqual(404, client.put('/v1/admin/courses/missing', headers=admin,
                                         json=dict(update, command_ref='missing-course-edit')).status_code)
+
+    def test_managed_course_creation_requires_campus_admin_and_uses_shared_catalog(self):
+        from fastapi.testclient import TestClient
+        from management.runtime_api import create_app
+        north, south, campus_admin, other_campus_admin, reviewer = self.permission_fixture()
+        client = TestClient(create_app(self.conninfo, lambda: 1000, allow_test_client=True))
+        route = '/v1/admin/courses'
+        for token in (ORGANIZATION_ADMIN_TOKEN, ADMIN_TOKEN, USER_TOKEN, reviewer):
+            result = client.post(route, headers={'Authorization': 'Bearer ' + token}, json=self.course_data())
+            self.assertEqual((403, 'campus_admin_required'), (result.status_code, result.json()['error']['code']))
+        for index, (campus, token) in enumerate(((north, campus_admin), (south, other_campus_admin))):
+            data = self.course_data(f'campus-course-{index}', name=f'虚构校区课程{index}')
+            created = client.post(route, headers={'Authorization': 'Bearer ' + token}, json=data)
+            self.assertEqual(201, created.status_code, created.text)
+            course_id = created.json()['course_id']
+            self.assertTrue(created.json()['active'])
+            self.assertIn(course_id, {item['id'] for item in self.store.admin_courses(other_campus_admin)['items']})
+            audit = self.read("SELECT detail FROM audit_log WHERE action='admin_course_created' AND entity_id=%s",
+                              (course_id,))
+            self.assertEqual(campus, audit['detail']['campus_id'])
         self.assertEqual(200, client.get('/admin-directory.js').status_code)
         self.assertEqual(2, self.read('SELECT count(*) AS n FROM api_commands')['n'])
 
@@ -2044,6 +2268,184 @@ class RuntimeBusinessTests(PermissionAlignmentChecks, unittest.TestCase):
                     expected_version=0, reason='虚构转班核对', command_ref=command)
         data.update(changes)
         return data
+
+    def test_new_class_schedules_lessons_and_reschedule_does_not_recreate_original_slot(self):
+        data = self.class_data(schedule={'teacher_id': 'teacher-a', 'first_date': '1970-01-03',
+                                         'start_time': '09:00', 'end_time': '10:30', 'interval_weeks': 1})
+        invalid = dict(data, schedule=dict(data['schedule'], end_time='08:00'))
+        self.assert_problem(422, 'invalid_class_schedule', self.store.admin_create_class, ADMIN_TOKEN, invalid)
+        class_id = self.store.admin_create_class(ADMIN_TOKEN, data)['class_id']
+        self.assertTrue(self.store.admin_create_class(ADMIN_TOKEN, data)['duplicate'])
+        first, = self.store.teacher_lessons(USER_TOKEN, '1970-01-03')['items']
+        following, = self.store.teacher_lessons(USER_TOKEN, '1970-01-10')['items']
+        self.assertEqual(class_id, first['class_id'])
+        new_start = int(datetime.fromisoformat('1970-01-04T09:00:00+08:00').timestamp())
+        self.store.admin_reschedule_lesson(ADMIN_TOKEN, first['id'],
+                                           self.reschedule_data(starts_at=new_start, ends_at=new_start + 5400))
+        self.store.extend_regular_schedule()
+        self.assertEqual([], self.store.teacher_lessons(USER_TOKEN, '1970-01-03')['items'])
+        self.assertEqual([first['id']], [row['id'] for row in self.store.teacher_lessons(USER_TOKEN, '1970-01-04')['items']])
+        self.assertEqual([following['id']], [row['id'] for row in self.store.teacher_lessons(USER_TOKEN, '1970-01-10')['items']])
+        self.assertEqual(1, len(self.store.teacher_lessons(USER_TOKEN, '1970-01-17')['items']))
+        self.assertEqual([], self.store.teacher_lessons(OTHER_USER_TOKEN, '1970-01-17')['items'])
+
+    def test_joint_class_shares_attendance_and_pays_each_teacher_the_full_rate(self):
+        from fastapi.testclient import TestClient
+        from management.runtime_api import create_app
+
+        _, _, admin, _, _ = self.permission_fixture()
+        data = self.class_data(schedule=dict(teacher_id='teacher-a', second_teacher_id='teacher-b',
+                               mode='joint', first_date='1970-01-24', start_time='09:00', end_time='10:30'))
+        client = TestClient(create_app(self.conninfo, lambda: 1000, allow_test_client=True))
+        headers = {'Authorization': 'Bearer ' + admin}
+        rejected = client.post('/v1/admin/classes', headers=headers, json=data)
+        self.assertEqual(403, rejected.status_code, rejected.text)
+        duplicate_teacher = dict(data, schedule=dict(data['schedule'], second_teacher_id='teacher-a'))
+        rejected = client.post('/v1/admin/classes', headers=headers, json=duplicate_teacher)
+        self.assertEqual(422, rejected.status_code, rejected.text)
+        with psycopg.connect(self.conninfo) as db:
+            db.execute("UPDATE teacher_campuses SET campus_id=(SELECT campus_id FROM teacher_campuses "
+                       "WHERE user_id='teacher-a') WHERE user_id='teacher-b'")
+            db.execute("UPDATE auth_sessions SET expires_at=4000000")
+        response = client.post('/v1/admin/classes', headers=headers, json=data)
+        self.assertEqual(201, response.status_code, response.text)
+        created = response.json()
+        self.assertEqual(['teacher-a', 'teacher-b'], created['teacher_ids'])
+        self.assertTrue(client.post('/v1/admin/classes', headers=headers, json=data).json()['duplicate'])
+        with psycopg.connect(self.conninfo) as db:
+            db.execute("INSERT INTO student_class_enrollments VALUES "
+                       "('joint-roster','org-fiction','student-a',%s,1000,NULL,0)", (created['class_id'],))
+            db.execute("INSERT INTO course_teaching_fee_rates VALUES('org-fiction','course-a',1,1,625)")
+        # After the initial window, let the second teacher's own calendar generate the next class.
+        second, = self.store.teacher_lessons(OTHER_USER_TOKEN, '1970-02-07')['items']
+        first, = self.store.teacher_lessons(USER_TOKEN, '1970-02-07')['items']
+        self.assertEqual((first['id'], 1), (second['id'], second['expected_count']))
+        lesson_id = first['id']
+        self.assertEqual('student-a', self.store.teacher_lesson(OTHER_USER_TOKEN, lesson_id)['students'][0]['student_id'])
+        self.store.clock = lambda: first['ends_at'] + 1
+        applied = self.store.teacher_correction(OTHER_USER_TOKEN, lesson_id, 'makeup', correction('joint-sign-in'))
+        self.assertEqual(9, applied['balance_units'])
+        self.assert_problem(409, 'attendance_conflict', self.store.teacher_correction,
+                            USER_TOKEN, lesson_id, 'makeup', correction('joint-duplicate'))
+        self.assertEqual(9, self.read("SELECT units FROM student_balances WHERE student_id='student-a'")['units'])
+        for token in (USER_TOKEN, OTHER_USER_TOKEN):
+            fees = self.store.teaching_fees(token, 'week')
+            paid, = fees['items'][0]['lessons']
+            self.assertEqual((lesson_id, 625, 625), (paid['id'], paid['total_cents'], fees['total_cents']))
+        self.assertEqual(1250, self.store.teaching_fees(admin, 'week', administrator=True)['total_cents'])
+        self.assertEqual(1, self.store.admin_weekly_report(admin)['overall']['arrived_count'])
+
+        with psycopg.connect(self.conninfo) as db:
+            db.execute("""INSERT INTO lesson_teacher_fee_overrides
+                (org_id,lesson_id,user_id,rate_cents,reason,set_by,updated_at)
+                VALUES('org-fiction',%s,'teacher-a',300,'One lesson rate','teacher-b',%s)""",
+                (lesson_id, self.store.clock()))
+        for period in ('week', 'month'):
+            for token, rate in ((USER_TOKEN, 300), (OTHER_USER_TOKEN, 625)):
+                fees = self.store.teaching_fees(token, period)
+                paid, = (row for row in fees['items'][0]['lessons'] if row['id'] == lesson_id)
+                self.assertEqual((rate, rate, 1), (paid['rate_cents'], paid['total_cents'], paid['arrived_count']))
+        self.assertEqual(925, self.store.teaching_fees(admin, 'week', administrator=True)['total_cents'])
+        self.assertEqual(9, self.read("SELECT units FROM student_balances WHERE student_id='student-a'")['units'])
+
+    def test_alternating_class_has_one_teacher_per_week_and_full_fee_for_that_teacher(self):
+        data = self.class_data(schedule=dict(teacher_id='teacher-a', second_teacher_id='teacher-b',
+                               mode='alternating', first_date='1970-01-10', start_time='09:00',
+                               end_time='10:30', interval_weeks=1))
+        created = self.store.admin_create_class(ADMIN_TOKEN, data)
+        self.assertEqual(2, len(created['schedule_ids']))
+        with psycopg.connect(self.conninfo) as db:
+            db.execute("INSERT INTO student_class_enrollments VALUES "
+                       "('rotation-roster','org-fiction','student-a',%s,1000,NULL,0)", (created['class_id'],))
+            db.execute("UPDATE auth_sessions SET expires_at=4000000")
+        for day, teacher, other in (('1970-01-24', USER_TOKEN, OTHER_USER_TOKEN),
+                                    ('1970-01-31', OTHER_USER_TOKEN, USER_TOKEN)):
+            lesson, = self.store.teacher_lessons(teacher, day)['items']
+            self.assertEqual(created['class_id'], lesson['class_id'])
+            self.assertEqual([], self.store.teacher_lessons(other, day)['items'])
+            self.assert_problem(403, 'lesson_scope', self.store.teacher_lesson, other, lesson['id'])
+            self.store.clock = lambda: lesson['ends_at'] + 1
+            self.store.teacher_correction(teacher, lesson['id'], 'makeup', correction('rotation-sign-in-' + day))
+            self.assertEqual(300, self.store.teaching_fees(teacher, 'week')['total_cents'])
+            self.assertEqual(0, self.store.teaching_fees(other, 'week')['total_cents'])
+
+    def test_joint_class_keeps_second_teacher_when_handing_over_or_substituting(self):
+        created = self.store.admin_create_class(ADMIN_TOKEN, self.class_data(schedule=dict(
+            teacher_id='teacher-a', second_teacher_id='teacher-b', mode='joint',
+            first_date='1970-01-10', start_time='09:00', end_time='10:30', interval_weeks=1)))
+        handover = dict(teacher_ids=['teacher-a'], expected_version=0,
+                        reason='虚构任课复核', command_ref='joint-teacher-handover')
+        self.assert_problem(409, 'schedule_teacher_conflict', self.store.admin_set_class_teacher,
+                            ADMIN_TOKEN, created['class_id'], handover)
+        self.store.admin_set_class_teacher(ADMIN_TOKEN, created['class_id'],
+                                           dict(handover, teacher_ids=['teacher-a', 'teacher-b']))
+        lesson, = self.store.admin_lessons(ADMIN_TOKEN, '1970-01-10')['items']
+        self.assertEqual({'teacher-a', 'teacher-b'}, set(lesson['original_teacher_ids']))
+        with psycopg.connect(self.conninfo) as db:
+            db.execute("""INSERT INTO users VALUES
+                ('teacher-c','org-fiction','fiction-teacher-c','虚构代课教师',TRUE,1,FALSE);
+                INSERT INTO roles VALUES('org-fiction','teacher-c','teacher');""")
+        substitution = dict(teacher_id='teacher-c', expected_version=0,
+                            reason='虚构临时代课', command_ref='joint-substitution')
+        substituted = self.store.admin_substitute_lesson(ADMIN_TOKEN, lesson['id'], substitution)
+        for primary in ('teacher-c', 'teacher-a'):
+            if primary == 'teacher-a':
+                self.store.admin_substitute_lesson(ADMIN_TOKEN, lesson['id'], dict(
+                    substitution, teacher_id=None, expected_version=substituted['version'],
+                    command_ref='joint-substitution-restored'))
+            actual = self.read('''SELECT array_agg(user_id ORDER BY user_id) AS ids
+                FROM effective_lesson_teachers WHERE lesson_id=%s''', (lesson['id'],))
+            self.assertEqual(sorted([primary, 'teacher-b']), actual['ids'])
+
+    def test_shared_teaching_upgrade_keeps_existing_lesson_assignments(self):
+        with psycopg.connect(self.conninfo) as db:
+            db.execute("""DROP VIEW effective_lesson_teachers;
+                ALTER TABLE classes DROP COLUMN joint_teaching;
+                ALTER TABLE class_schedule_templates DROP COLUMN co_teacher_id;
+                ALTER TABLE lesson_teachers DROP COLUMN is_co_teacher;
+                DELETE FROM schema_migrations WHERE version='runtime-shared-teaching-v1';""")
+            db.execute("""CREATE VIEW effective_lesson_teachers AS SELECT lt.org_id,lt.lesson_id,lt.user_id,
+                FALSE AS is_substitute FROM lesson_teachers lt
+                WHERE NOT EXISTS (SELECT 1 FROM lesson_substitutions s
+                                  WHERE s.org_id=lt.org_id AND s.lesson_id=lt.lesson_id)
+                UNION ALL SELECT org_id,lesson_id,user_id,TRUE FROM lesson_substitutions;
+                INSERT INTO lesson_substitutions VALUES('org-fiction','lesson-a','teacher-b');""")
+            before = db.execute('SELECT * FROM effective_lesson_teachers ORDER BY lesson_id,user_id').fetchall()
+            runtime_schema.upgrade_staff_schema(db)
+            runtime_schema.upgrade_staff_schema(db)
+            self.assertEqual('ready', runtime_schema.runtime_readiness(db)['status'])
+            self.assertEqual(before, db.execute(
+                'SELECT * FROM effective_lesson_teachers ORDER BY lesson_id,user_id').fetchall())
+
+    def test_existing_joint_class_creates_manual_lessons_and_template_with_both_teachers(self):
+        created = self.store.admin_create_class(ADMIN_TOKEN, self.class_data())
+        class_id = created['class_id']
+        with psycopg.connect(self.conninfo) as db:
+            db.execute('UPDATE classes SET joint_teaching=TRUE WHERE id=%s', (class_id,))
+            db.execute("""INSERT INTO student_class_enrollments VALUES
+                ('manual-joint-roster','org-fiction','student-a',%s,1000,NULL,0)""", (class_id,))
+            db.execute("INSERT INTO course_teaching_fee_rates VALUES('org-fiction','course-a',1,1,100)")
+        self.store.admin_set_class_teacher(ADMIN_TOKEN, class_id, dict(
+            teacher_ids=['teacher-a','teacher-b'], expected_version=0, reason='虚构共同任课',
+            command_ref='manual-joint-teachers'))
+        template = self.store.admin_create_schedule_template(ADMIN_TOKEN,
+            self.schedule_data('manual-joint-template', class_id=class_id, teacher_id='teacher-b'))
+        start = int(datetime.fromisoformat('1970-01-02T09:00:00+08:00').timestamp())
+        first = self.store.admin_create_lesson(ADMIN_TOKEN, dict(
+            class_id=class_id, teacher_id='teacher-a', starts_at=start, ends_at=start+5400,
+            charge_units=1, command_ref='manual-joint-lesson'))
+        following = self.store.admin_create_lesson(ADMIN_TOKEN, dict(
+            class_id=class_id, teacher_id='teacher-b', schedule_id=template['schedule_id'],
+            starts_at=start+86400, ends_at=start+86400+5400, charge_units=1, command_ref='manual-joint-linked'))
+        for lesson in (first, following):
+            self.assertEqual(1, lesson['roster_count'])
+            for token in (USER_TOKEN, OTHER_USER_TOKEN):
+                self.assertEqual('student-a', self.store.teacher_lesson(token, lesson['lesson_id'])['students'][0]['student_id'])
+        self.store.clock = lambda: first['ends_at'] + 1
+        self.store.teacher_correction(USER_TOKEN, first['lesson_id'], 'makeup', correction('manual-joint-arrived'))
+        for token in (USER_TOKEN, OTHER_USER_TOKEN):
+            result = self.store.teaching_fees(token, 'week')
+            self.assertEqual(100, result['total_cents'])
 
     def test_admin_class_create_edit_is_scoped_versioned_and_idempotent(self):
         data = self.class_data()
@@ -2398,6 +2800,391 @@ class RuntimeBusinessTests(PermissionAlignmentChecks, unittest.TestCase):
         self.assertEqual(201, result.status_code, result.text)
         self.assertEqual(('student-a', 9), (result.json()['student_id'], result.json()['balance_units']))
 
+    def test_roster_face_enrollment_is_pilot_scoped_and_requires_no_lesson(self):
+        from fastapi.testclient import TestClient
+        from management.runtime_api import create_app
+
+        class_id = self.store.admin_create_class(ADMIN_TOKEN, self.class_data())['class_id']
+        with psycopg.connect(self.conninfo) as db:
+            db.execute("INSERT INTO teacher_classes VALUES('org-fiction','teacher-a',%s)", (class_id,))
+            db.execute("""INSERT INTO student_class_enrollments VALUES
+                ('roster-face-test','org-fiction','student-a',%s,0,NULL,0)""", (class_id,))
+        with patch.dict('os.environ', {'RUNTIME_ROSTER_FACE_CLASS_IDS': class_id}):
+            app = create_app(self.conninfo, lambda: 1000, allow_test_client=True,
+                             face_key=FACE_KEY, web_face_enabled=True)
+        client = TestClient(app)
+        teacher = {'Authorization': 'Bearer ' + USER_TOKEN}
+        other = {'Authorization': 'Bearer ' + OTHER_USER_TOKEN}
+        admin = {'Authorization': 'Bearer ' + ADMIN_TOKEN}
+        path = '/v1/teacher/students/student-a/face-profile'
+        roster = client.get('/v1/teacher/students', headers=teacher).json()
+        self.assertEqual([class_id], [item['id'] for item in roster['classes'] if item['can_enroll_face']])
+        self.assertFalse(next(item for item in roster['items'] if item['class_id']==class_id)['face_registered'])
+        payload = dict(face_profile('roster-enrollment'), class_id=class_id, identity_confirmed=True)
+        self.assertEqual(401, client.put(path, json=payload).status_code)
+        self.assertEqual(403, client.put(path, headers=admin, json=payload).status_code)
+        self.assertEqual(404, client.put(path, headers=other, json=payload).status_code)
+        self.assertEqual(404, client.put(path.replace('student-a','student-b'), headers=teacher, json=payload).status_code)
+        closed = client.put(path, headers=teacher, json=dict(payload, class_id='class-a'))
+        self.assertEqual(403, closed.status_code)
+        self.assertEqual('teacher_roster_face_closed', closed.json()['error']['code'])
+        self.assertEqual(422, client.put(path, headers=teacher, json=dict(payload, identity_confirmed=False)).status_code)
+        self.assertEqual(422, client.put(path, headers=teacher, json=dict(payload, consent_ref=' ')).status_code)
+        saved = client.put(path, headers=teacher, json=payload)
+        self.assertEqual(201, saved.status_code, saved.text)
+        retry = client.put(path, headers=teacher, json=payload)
+        self.assertEqual(200, retry.status_code)
+        self.assertEqual(saved.json()['profile_id'], retry.json()['profile_id'])
+        with psycopg.connect(self.conninfo) as db:
+            db.execute("INSERT INTO teacher_classes VALUES('org-fiction','teacher-b',%s)", (class_id,))
+        other_roster = client.get('/v1/teacher/students', headers=other).json()
+        self.assertTrue(next(item for item in other_roster['items'] if item['class_id']==class_id)['face_registered'])
+        conflict = client.put(path, headers=other, json=dict(payload, command_ref='another-teacher'))
+        self.assertEqual(409, conflict.status_code)
+        self.assertEqual('face_profile_exists', conflict.json()['error']['code'])
+        self.assertEqual(1, self.read('SELECT count(*) AS n FROM face_profiles')['n'])
+        self.assertEqual(0, self.read('SELECT count(*) AS n FROM lessons WHERE class_id=%s', (class_id,))['n'])
+        self.assertEqual(0, self.read('SELECT count(*) AS n FROM attendance_events')['n'])
+        self.assertEqual(10, self.read("SELECT units FROM student_balances WHERE student_id='student-a'")['units'])
+
+    def test_teacher_temporary_transfer_moves_one_roster_and_supports_undo_and_tablet_resolution(self):
+        from fastapi.testclient import TestClient
+        from management.runtime_api import create_app
+
+        north, _, _, _, _ = self.permission_fixture()
+        with psycopg.connect(self.conninfo) as db:
+            db.execute("UPDATE lessons SET starts_at=3000,ends_at=9000 WHERE id='lesson-a'")
+            db.execute("UPDATE lessons SET starts_at=4500,ends_at=9900 WHERE id='lesson-b'")
+            db.execute("UPDATE lesson_students SET charge_units=2 WHERE lesson_id='lesson-b'")
+        client = TestClient(create_app(self.conninfo, lambda: self.store.clock(), allow_test_client=True))
+        source = '/v1/teacher/lessons/lesson-a/students/student-a/temporary-transfer'
+        owner = {'Authorization': 'Bearer ' + USER_TOKEN}
+        other = {'Authorization': 'Bearer ' + OTHER_USER_TOKEN}
+        choice = dict(target_lesson_id='lesson-b',command_ref='temporary-first')
+        self.assertEqual(403, client.get(source+'-options?date=1970-01-01',headers=other).status_code)
+        self.assertEqual(409, client.post(source,headers=owner,json=choice).status_code)
+        with psycopg.connect(self.conninfo) as db:
+            db.execute("UPDATE classes SET campus_id=%s WHERE id='class-b'", (north,))
+            db.execute("UPDATE lessons SET campus_id=%s WHERE id='lesson-b'", (north,))
+        choices = client.get(source+'-options?date=1970-01-01',headers=owner)
+        self.assertEqual(200,choices.status_code,choices.text)
+        self.assertEqual(['lesson-b'],[item['id'] for item in choices.json()['items']])
+        first = client.post(source,headers=owner,json=choice)
+        self.assertEqual(201,first.status_code,first.text)
+        self.assertEqual(200,client.post(source,headers=owner,json=choice).status_code)
+        source_student, = self.store.teacher_lesson(USER_TOKEN,'lesson-a')['students']
+        self.assertEqual((False,'虚构乙班'),(source_student['expected'],source_student['temporary_transfer_to']))
+        target_student = next(row for row in self.store.teacher_lesson(OTHER_USER_TOKEN,'lesson-b')['students']
+                              if row['student_id']=='student-a')
+        self.assertEqual(('虚构甲班',1),(target_student['temporary_transfer_from'],target_student['charge_units']))
+        self.assertEqual((0,0),tuple(self.store.teacher_lessons(USER_TOKEN,'1970-01-01')['items'][0][key]
+                                   for key in ('expected_count','leave_count')))
+        self.assertEqual(10,self.read("SELECT units FROM student_balances WHERE student_id='student-a'")['units'])
+        self.assert_problem(409,'attendance_conflict',self.store.tablet_checkin,DEVICE_TOKEN,checkin())
+        resolved=self.store.tablet_resolve_checkin(DEVICE_TOKEN,checkin())
+        self.assertEqual(('leave',10),(resolved['status'],resolved['balance_units']))
+        undo=dict(command_ref='undo-first')
+        self.assertEqual(403,client.post(source+'/undo',headers=other,json=undo).status_code)
+        cancelled=client.post(source+'/undo',headers=owner,json=undo)
+        self.assertEqual(200,cancelled.status_code,cancelled.text)
+        self.assertEqual(200,client.post(source+'/undo',headers=owner,json=undo).status_code)
+        self.assertTrue(self.store.teacher_lesson(USER_TOKEN,'lesson-a')['students'][0]['expected'])
+        self.assertFalse(any(row['student_id']=='student-a'
+                            for row in self.store.teacher_lesson(OTHER_USER_TOKEN,'lesson-b')['students']))
+        self.assertEqual(201,client.post(source,headers=owner,json=dict(choice,command_ref='temporary-second')).status_code)
+        self.store.clock=lambda:5000
+        debit=self.store.teacher_correction(OTHER_USER_TOKEN,'lesson-b','makeup',correction('temporary-arrived'))
+        self.assertEqual(9,debit['balance_units'])
+        self.assertEqual(409,client.post(source+'/undo',headers=owner,json=dict(command_ref='after-attendance')).status_code)
+        self.assert_problem(409,'attendance_conflict',self.store.teacher_correction,
+                            USER_TOKEN,'lesson-a','makeup',correction('duplicate-debit'))
+        self.assertEqual('class-a',self.read("""SELECT class_id FROM student_class_enrollments
+                         WHERE student_id='student-a' AND left_at IS NULL""")['class_id'])
+
+    def test_teacher_temporary_transfer_after_original_lesson_ends_can_select_tomorrow(self):
+        from fastapi.testclient import TestClient
+        from management.runtime_api import create_app
+
+        north, _, _, _, _ = self.permission_fixture()
+        with psycopg.connect(self.conninfo) as db:
+            db.execute("UPDATE lessons SET starts_at=1200,ends_at=4800 WHERE id='lesson-a'")
+            db.execute("UPDATE classes SET campus_id=%s WHERE id='class-b'", (north,))
+            db.execute("UPDATE lessons SET starts_at=4500+86400,ends_at=9900+86400,campus_id=%s WHERE id='lesson-b'", (north,))
+
+        self.store.clock = lambda: 5000
+        client = TestClient(create_app(self.conninfo, lambda: self.store.clock(), allow_test_client=True))
+        headers = {'Authorization': 'Bearer ' + USER_TOKEN}
+        path = '/v1/teacher/lessons/lesson-a/students/student-a/temporary-transfer'
+        target = dict(target_lesson_id='lesson-b',command_ref='transfer-next-day')
+        self.assertEqual([], client.get(path+'-options?date=1970-01-01',headers=headers).json()['items'])
+        options = client.get(path+'-options?date=1970-01-02',headers=headers)
+        self.assertEqual(200,options.status_code,options.text)
+        self.assertEqual(['lesson-b'],[item['id'] for item in options.json()['items']])
+        moved = client.post(path,headers=headers,json=target)
+        self.assertEqual(201,moved.status_code,moved.text)
+        self.assertEqual(10,self.read("SELECT units FROM student_balances WHERE student_id='student-a'")['units'])
+        undo = client.post(path+'/undo',headers=headers,json=dict(command_ref='undo-next-day'))
+        self.assertEqual(200,undo.status_code,undo.text)
+        self.store.clock = lambda: 9901+86400
+        expired = client.post(path,headers=headers,json=dict(target,command_ref='expired-target'))
+        self.assertEqual(409,expired.status_code,expired.text)
+        self.assertEqual('temporary_transfer_target',expired.json()['error']['code'])
+
+        self.store.clock = lambda: 5000
+        self.store.teacher_correction(USER_TOKEN,'lesson-a','leave',dict(correction('source-leave'),expected_revision=2))
+        conflict = client.post(path,headers=headers,json=dict(target,command_ref='already-processed'))
+        self.assertEqual(409,conflict.status_code,conflict.text)
+        self.assertEqual('attendance_conflict',conflict.json()['error']['code'])
+
+    def test_multi_campus_administrator_selects_one_authorized_scope_at_a_time(self):
+        from fastapi.testclient import TestClient
+        from management.runtime_api import create_app
+        from tests.runtime_permission_checks import PASSWORD
+
+        north, south, _, _, _ = self.permission_fixture()
+        client = TestClient(create_app(self.conninfo,lambda:1000,allow_test_client=True))
+        login = '/v1/auth/login'
+        staff = client.post(login,json={'login':'north-admin','password':PASSWORD}).json()['access_token']
+        headers = {'Authorization':'Bearer '+staff}
+        change = dict(login='north-admin',role='campus_admin',campus_id=north,
+                      additional_campus_ids=[south],reason='第二个获授权的校区')
+        denied = client.put('/v1/admin/staff-access',headers=headers,json=change)
+        self.assertEqual(403,denied.status_code)
+        owner = {'Authorization':'Bearer '+ORGANIZATION_ADMIN_TOKEN}
+        granted = client.put('/v1/admin/staff-access',headers=owner,json=change)
+        self.assertEqual(200,granted.status_code,granted.text)
+        self.assertEqual(401,client.get('/v1/me',headers=headers).status_code)
+        staff = client.post(login,json={'login':'north-admin','password':PASSWORD}).json()['access_token']
+        headers = {'Authorization':'Bearer '+staff}
+        identity = client.get('/v1/me',headers=headers).json()
+        self.assertEqual(north,identity['campus_id'])
+        self.assertEqual({north,south},{campus['id'] for campus in identity['campus_admin_choices']})
+        for campus,expected in [(north,'class-a'),(south,'class-b')]:
+            selected = dict(headers,**{'X-Workbench-Role':'campus_admin','X-Workbench-Campus':campus})
+            self.assertEqual(campus,client.get('/v1/me',headers=selected).json()['campus_id'])
+            self.assertEqual([expected],[item['id'] for item in client.get('/v1/admin/classes',headers=selected).json()['items']])
+        forged = dict(headers,**{'X-Workbench-Role':'campus_admin','X-Workbench-Campus':'unknown'})
+        self.assertEqual(403,client.get('/v1/admin/classes',headers=forged).status_code)
+        self.assertEqual(403,client.get('/v1/me',headers=dict(headers,**{'X-Workbench-Campus':south})).status_code)
+        removed = client.put('/v1/admin/staff-access',headers=owner,json=dict(change,additional_campus_ids=[]))
+        self.assertEqual(200,removed.status_code)
+        staff = client.post(login,json={'login':'north-admin','password':PASSWORD}).json()['access_token']
+        revoked={'Authorization':'Bearer '+staff,'X-Workbench-Role':'campus_admin','X-Workbench-Campus':south}
+        self.assertEqual(403,client.get('/v1/admin/classes',headers=revoked).status_code)
+
+    def test_personal_profile_is_private_and_password_change_revokes_old_sessions(self):
+        from fastapi.testclient import TestClient
+        from management.runtime_api import create_app
+        from tests.runtime_permission_checks import PASSWORD
+
+        self.permission_fixture()
+        clock = [int(datetime.fromisoformat('2026-12-01T16:00:00+08:00').timestamp())]
+        with psycopg.connect(self.conninfo) as db:
+            db.execute('UPDATE auth_sessions SET expires_at=%s',(clock[0]+3600,))
+        client = TestClient(create_app(self.conninfo,lambda:clock[0],allow_test_client=True))
+        def bearer(token):
+            return {'Authorization':'Bearer '+token}
+
+        profile, password = '/v1/me/profile','/v1/me/password'
+        teacher, other = bearer(USER_TOKEN), bearer(OTHER_USER_TOKEN)
+        initial = client.get(profile,headers=teacher)
+        self.assertEqual(200,initial.status_code)
+        self.assertIsNone(initial.json()['birth_date'])
+        self.assertEqual('虚构教师甲',initial.json()['registered_name'])
+        self.assertEqual(401,client.get(profile).status_code)
+        self.assertEqual(401,client.get(profile,headers=bearer(DEVICE_TOKEN)).status_code)
+        details = dict(display_name='课堂昵称',birth_date='1996-02-29',revision=0)
+        self.assertEqual(422,client.put(profile,headers=teacher,json=dict(details,birth_date='2100-01-01')).status_code)
+        self.assertEqual(422,client.put(profile,headers=teacher,json=dict(details,user_id='teacher-b')).status_code)
+        saved = client.put(profile,headers=teacher,json=details)
+        self.assertEqual(200,saved.status_code,saved.text)
+        self.assertEqual('1996-02-29',client.get(profile,headers=teacher).json()['birth_date'])
+        self.assertIsNone(client.get(profile,headers=other).json()['birth_date'])
+        me=client.get('/v1/me',headers=teacher).json()
+        self.assertEqual('虚构教师甲',me['display_name'])
+        self.assertEqual('课堂昵称',me['profile_display_name'])
+        self.assertNotIn('birth_date',me)
+        self.assertEqual(409,client.put(profile,headers=teacher,json=details).status_code)
+        cleared = client.put(profile,headers=teacher,json=dict(details,birth_date=None,revision=1))
+        self.assertIsNone(cleared.json()['birth_date'])
+
+        login='/v1/auth/login'
+        original=dict(login='fiction-teacher-a',password=PASSWORD)
+        parallel=client.post(login,json=original).json()['access_token']
+        wrong=dict(current_password='incorrect',new_password='Fiction-new-credential!')
+        for _ in range(5):
+            self.assertEqual(422,client.put(password,headers=teacher,json=wrong).status_code)
+        correct=dict(wrong,current_password=PASSWORD)
+        self.assertEqual(429,client.put(password,headers=teacher,json=correct).status_code)
+        clock[0]+=301
+        self.assertEqual(200,client.put(password,headers=teacher,json=correct).status_code)
+        self.assertEqual(401,client.get(profile,headers=teacher).status_code)
+        self.assertEqual(401,client.get(profile,headers=bearer(parallel)).status_code)
+        self.assertEqual(401,client.post(login,json=original).status_code)
+        new=client.post(login,json=dict(original,password=correct['new_password']))
+        self.assertEqual(200,new.status_code,new.text)
+        self.assertEqual('课堂昵称',client.get(profile,headers=bearer(new.json()['access_token'])).json()['display_name'])
+        self.assertEqual(200,client.get(profile,headers=other).status_code)
+
+    def test_wechat_attendance_pilot_binds_once_and_sends_only_confirmed_attendance(self):
+        import re
+        from urllib.parse import parse_qs, urlsplit
+        from fastapi.testclient import TestClient
+        from management.runtime_api import create_app
+        from management.runtime_wechat import PARENT_PATH, WechatGateway
+
+        class FixtureWechat(WechatGateway):
+            def _request(self, path, *, query=None, body=None):
+                if path == '/sns/oauth2/access_token':
+                    return {'openid': 'guardian-' + query['code']}
+                if path == '/cgi-bin/stable_token':
+                    return {'access_token': 'fiction-fixture-token', 'expires_in': 7200}
+                if path == '/cgi-bin/user/info':
+                    return {'subscribe': 1}
+                if path == '/cgi-bin/message/template/send':
+                    delivered.append(body)
+                    return {'errcode': 0, 'msgid': 1000 + len(delivered)}
+                raise AssertionError(path)
+
+        north, _, campus, _, _ = self.permission_fixture()
+        self.store.clock = lambda: clock[0]
+        clock, delivered = [1000], []
+        gateway = FixtureWechat('wx0123456789abcdef', 'fiction-secret', 'fiction-template', 'https://testserver',
+                                 'org-fiction', 'class-a', lambda: clock[0])
+        app = create_app(self.conninfo, lambda: clock[0], allow_test_client=True,
+                         face_key=FACE_KEY, web_face_enabled=True, wechat=gateway)
+        school = TestClient(app, base_url='https://testserver')
+        store = app.state.runtime_store
+        headers = {'Authorization': 'Bearer ' + campus, 'X-Workbench-Role': 'campus_admin'}
+        endpoint = '/v1/admin/students/student-a/wechat-parent-invite'
+        self.assertEqual(404, school.post(endpoint, headers=headers).status_code)
+        invite = store.issue_wechat_parent_invite(campus, 'student-a')
+        self.assertNotEqual(invite['code'],self.read('SELECT token_hash FROM wechat_parent_invites')['token_hash'])
+
+        portal = PARENT_PATH
+        parent = TestClient(app, base_url='https://testserver')
+        wechat_browser = {'User-Agent':'Mozilla/5.0 MicroMessenger/8.0'}
+        menu = parent.get(portal, headers=wechat_browser, follow_redirects=False)
+        self.assertEqual(303, menu.status_code)
+        self.assertEqual('open.weixin.qq.com', urlsplit(menu.headers['location']).hostname)
+        fallback = parent.get(portal+'?after_wechat=1', headers=wechat_browser, follow_redirects=False)
+        self.assertEqual(200, fallback.status_code)
+        self.assertIn('微信登录', fallback.text)
+        self.assertNotIn('虚构学生甲', fallback.text)
+        self.assertEqual(200, parent.get(portal+'/style.css').status_code)
+        start = parent.get(portal+'/authorize',follow_redirects=False)
+        state = parse_qs(urlsplit(start.headers['location']).query)['state'][0]
+        self.assertEqual(400,parent.get(portal+'/callback',params=dict(code='a',state='forged')).status_code)
+        login = parent.get(portal+'/callback',params=dict(code='a',state=state),follow_redirects=False)
+        self.assertIn('HttpOnly',login.headers['set-cookie'])
+        self.assertEqual(303,login.status_code,login.text)
+        self.assertEqual(portal+'?after_wechat=1',login.headers['location'])
+        self.assertEqual(403,parent.post(portal,data={'invite':invite['code']}).status_code)
+
+        def submit(browser, values):
+            page = browser.get(portal)
+            self.assertEqual('same-origin', page.headers['referrer-policy'])
+            csrf = re.search(r'name="csrf" value="([^\"]+)"',page.text)[1]
+            return browser.post(portal, data=dict(values,csrf=csrf),
+                                headers={'Origin':'https://testserver'}, follow_redirects=False)
+
+        self.assertEqual('cross_origin_rejected', parent.post(
+            portal, data={'invite': invite['code']}, headers={'Origin': 'null'}).json()['error']['code'])
+
+        self.assertEqual(303,submit(parent, {'invite':invite['code']}).status_code)
+        current = parent.get(portal, headers=wechat_browser, follow_redirects=False)
+        self.assertEqual(200, current.status_code)
+        for text in ('虚构学生甲', '当前班级', '虚构甲班', '虚构北校区', '剩余课时', '10 <span>课时</span>', '绑定另一位学生'):
+            self.assertIn(text, current.text)
+        self.assertNotIn('虚构学生乙', current.text)
+        self.assertEqual(409,submit(parent, {'invite':invite['code']}).status_code)
+
+        other_guardian = TestClient(app, base_url='https://testserver')
+        other_invite = store.issue_wechat_parent_invite(campus, 'student-a')['code']
+        start = other_guardian.get(portal+'/authorize',follow_redirects=False)
+        state = parse_qs(urlsplit(start.headers['location']).query)['state'][0]
+        self.assertEqual(303,other_guardian.get(portal+'/callback',params=dict(code='b',state=state),follow_redirects=False).status_code)
+        self.assertEqual(303,submit(other_guardian, {'invite':other_invite}).status_code)
+
+        with psycopg.connect(self.conninfo) as db:
+            db.execute("UPDATE lessons SET starts_at=1100,ends_at=2000 WHERE id='lesson-a'")
+            db.execute("INSERT INTO lessons(id,org_id,class_id,campus_id,starts_at,ends_at,state,created_at) "
+                       "SELECT 'lesson-c',org_id,class_id,campus_id,1201,2100,'scheduled',1 FROM lessons WHERE id='lesson-a'")
+            db.execute("INSERT INTO lesson_teachers(org_id,lesson_id,user_id,teacher_name) VALUES('org-fiction','lesson-c','teacher-a','虚构教师甲')")
+            db.execute("INSERT INTO lesson_students VALUES('org-fiction','class-a','lesson-c','student-a',TRUE,1)")
+            db.execute("INSERT INTO attendance_records VALUES('org-fiction','lesson-c','student-a','missing',0,NULL,1)")
+        clock[0] = 1200
+        tablet_data = dict(checkin('wechat-tablet'),occurred_at=1200)
+        self.assertFalse(store.tablet_checkin(DEVICE_TOKEN,tablet_data)['duplicate'])
+        self.assertTrue(store.tablet_checkin(DEVICE_TOKEN,tablet_data)['duplicate'])
+        self.assertTrue(store.send_next_wechat_attendance())
+        self.assertTrue(store.send_next_wechat_attendance())
+        self.assertFalse(store.send_next_wechat_attendance())
+        self.assertEqual({'guardian-a','guardian-b'},{item['touser'] for item in delivered})
+        self.assertEqual(2,len(delivered))
+        self.assertEqual('9',delivered[0]['data']['character_string27']['value'])
+
+        store.admin_face_profile(campus,'student-a',face_profile('pilot-face'))
+        clock[0] = 1202
+        store.teacher_face_checkin(USER_TOKEN,'lesson-c',face_checkin('wechat-web'))
+        binding = self.read("SELECT id FROM parent_student_bindings WHERE openid='guardian-a'")['id']
+        self.assertEqual(303,submit(parent,{'binding':binding}).status_code)
+        self.assertNotIn('剩余课时', parent.get(portal).text)
+        self.assertIn('8 <span>课时</span>', other_guardian.get(portal).text)
+        self.assertTrue(store.send_next_wechat_attendance())
+        self.assertTrue(store.send_next_wechat_attendance())
+        self.assertFalse(store.send_next_wechat_attendance())
+        self.assertEqual(3,len(delivered))
+        self.assertEqual('guardian-b',delivered[-1]['touser'])
+        self.assertEqual('8',delivered[-1]['data']['character_string27']['value'])
+        self.assertEqual('failed',self.read("SELECT status FROM notification_outbox WHERE source_event_id='lesson-c' AND binding_id=%s",(binding,))['status'])
+
+        form = dict(campus_name='虚构北校区', class_name='虚构甲班', student_name='虚构学生甲',
+                    guardian_name='虚构家长甲', relationship='父亲')
+        self.assertEqual(422, submit(parent, dict(form, class_name='另一校区的班')).status_code)
+        self.assertEqual(303, submit(parent, form).status_code)
+        self.assertEqual(303, submit(parent, form).status_code)
+        self.assertIn('待任课老师确认', parent.get(portal).text)
+        self.assertNotIn('申请进度', other_guardian.get(portal).text)
+        self.assertEqual(0, self.read('SELECT count(*) AS n FROM parent_student_bindings '
+                                     "WHERE openid='guardian-a' AND unbound_at IS NULL")['n'])
+        review = '/v1/teacher/wechat-parent-applications'
+        teacher = {'Authorization':'Bearer '+USER_TOKEN, 'X-Workbench-Role':'teacher'}
+        unrelated = {'Authorization':'Bearer '+OTHER_USER_TOKEN, 'X-Workbench-Role':'teacher'}
+        self.assertEqual(403, school.get(review, headers=headers).status_code)
+        self.assertEqual([], school.get(review, headers=unrelated).json()['items'])
+        self.assertTrue(school.get('/v1/me', headers=teacher).json()['wechat_teacher_review_enabled'])
+        items = school.get(review, headers=teacher).json()['items']
+        self.assertEqual(1, len(items))
+        self.assertEqual('虚构家长甲', items[0]['guardian_name'])
+        decision_path = review + '/' + items[0]['id']
+        approval = dict(decision='approved', student_id='student-a', identity_confirmed=True)
+        self.assertEqual(403, school.post(decision_path, headers=headers, json=approval).status_code)
+        self.assertEqual(404, school.post(decision_path, headers=unrelated, json=approval).status_code)
+        self.assertEqual(422, school.post(decision_path, headers=teacher, json=dict(
+            approval, identity_confirmed=False)).status_code)
+        self.assertEqual(404, school.post(decision_path, headers=teacher, json=dict(
+            approval, student_id='student-b')).status_code)
+        with psycopg.connect(self.conninfo) as db:
+            db.execute("INSERT INTO teacher_classes VALUES('org-fiction','teacher-b','class-a')")
+        self.assertEqual('approved', school.post(decision_path, headers=unrelated, json=approval).json()['status'])
+        self.assertEqual(409, school.post(decision_path, headers=teacher, json=approval).status_code)
+        self.assertIn('已通过', parent.get(portal).text)
+        self.assertIn('关闭通知并解绑', parent.get(portal).text)
+        self.assertEqual([], school.get(review, headers=teacher).json()['items'])
+        with psycopg.connect(self.conninfo) as db:
+            db.execute("INSERT INTO annual_programs VALUES('annual-test','org-fiction',%s,'虚构年费班',1500000,1)", (north,))
+            db.execute("INSERT INTO annual_program_classes VALUES('org-fiction','class-a','annual-test',300)")
+        annual = parent.get(portal).text
+        self.assertIn('按年度计费', annual)
+        self.assertNotIn('剩余课时', annual)
+        with psycopg.connect(self.conninfo) as db:
+            db.execute("INSERT INTO student_class_enrollments VALUES('real-second-class','org-fiction','student-a','class-b',0,NULL,0)")
+        mixed = parent.get(portal).text
+        self.assertIn('虚构乙班', mixed)
+        self.assertIn('普通课时余额', mixed)
+        self.assertNotIn('虚构学生乙', mixed)
+
     def test_http_face_profile_and_checkin_statuses_and_validation(self):
         from fastapi.testclient import TestClient
         from management.runtime_api import create_app
@@ -2705,7 +3492,7 @@ class RuntimeBusinessTests(PermissionAlignmentChecks, unittest.TestCase):
         self.assert_problem(409, 'login_exists', self.store.admin_create_account,
                             ADMIN_TOKEN, self.account_data('account-existing', login='fiction-teacher-a'))
         self.assert_problem(422, 'invalid_account', self.store.admin_create_account,
-                            ADMIN_TOKEN, self.account_data('account-short', password='short'))
+                            ADMIN_TOKEN, self.account_data('account-invalid', password=123456))
         listed = next(row for row in self.store.admin_accounts(ADMIN_TOKEN)['items']
                       if row['id'] == created['user_id'])
         self.assertEqual(('fiction-new-teacher', True, 0, True, []), tuple(listed[key] for key in (
@@ -2796,7 +3583,7 @@ class RuntimeBusinessTests(PermissionAlignmentChecks, unittest.TestCase):
         self.assertEqual(403, client.get('/v1/admin/accounts', headers=teacher).status_code)
         self.assertEqual(401, client.post('/v1/admin/accounts', json=self.account_data('http-anonymous')).status_code)
         self.assertEqual(422, client.post('/v1/admin/accounts', headers=admin,
-                                          json=self.account_data('http-short', password='short')).status_code)
+                                          json=self.account_data('http-invalid', password=123456)).status_code)
         self.assertEqual(422, client.put(path + '/status', headers=admin,
                                          json=self.account_status_data('http-extra', expected_version=3,
                                                                        unexpected=True)).status_code)
@@ -2805,6 +3592,1239 @@ class RuntimeBusinessTests(PermissionAlignmentChecks, unittest.TestCase):
         self.assertNotIn('password', created.json())
         self.assertEqual(2, self.read('SELECT count(*) AS n FROM balance_ledger')['n'])
         self.assertEqual(0, self.read('SELECT count(*) AS n FROM attendance_events')['n'])
+
+    def test_workbench_passwords_accept_defaults_and_custom_lengths(self):
+        from fastapi.testclient import TestClient
+        from management.runtime_api import create_app
+        from management.runtime_service import canonical_digest
+
+        with psycopg.connect(self.conninfo, row_factory=dict_row) as connection:
+            self.provision_management_fixture(connection)
+        client = TestClient(create_app(self.conninfo, lambda: 1000, allow_test_client=True))
+        manager = {'Authorization': 'Bearer ' + ORGANIZATION_ADMIN_TOKEN}
+        request = self.account_data('http-password-default', login='default.teacher')
+        del request['password']
+        created = client.post('/v1/admin/accounts', headers=manager, json=request)
+        self.assertEqual(201, created.status_code, created.text)
+        self.assertNotIn('password', created.json())
+        password_path = '/v1/admin/accounts/' + created.json()['user_id'] + '/password'
+        default_replay = client.post('/v1/admin/accounts', headers=manager, json=dict(request, password='123456'))
+        self.assertTrue(default_replay.json()['duplicate'])
+        self.assertEqual(409, client.post('/v1/admin/accounts', headers=manager,
+                                        json=dict(request, password='7')).status_code)
+        def login(account, password):
+            return client.post('/v1/auth/login', json={'login': account, 'password': password})
+
+        self.assertEqual(200, login('default.teacher', '123456').status_code)
+        for version, password in enumerate(('7', '复' * 160, '')):
+            reset = self.account_password_data('password-length-' + str(version),
+                                               expected_version=version, password=password)
+            response = client.put(password_path, headers=manager, json=reset)
+            self.assertEqual(200, response.status_code, response.text)
+            self.assertEqual(200, login('default.teacher', password or '123456').status_code)
+        staff = client.put('/v1/admin/staff-access', headers=manager, json={
+            'login': 'default.reviewer', 'role': 'performance_reviewer', 'display_name': '虚构审核员',
+            'reason': '验证默认密码',
+        })
+        self.assertEqual(200, staff.status_code, staff.text)
+        self.assertEqual(200, login('default.reviewer', '123456').status_code)
+        legacy = self.account_data('legacy-password-receipt', login='legacy.teacher')
+        self.assertEqual(201, client.post('/v1/admin/accounts', headers=manager, json=legacy).status_code)
+        with psycopg.connect(self.conninfo) as connection:
+            connection.execute('UPDATE api_commands SET request_digest=%s WHERE command_ref=%s',
+                               (canonical_digest('admin_create_account', legacy), legacy['command_ref']))
+        self.assertTrue(client.post('/v1/admin/accounts', headers=manager, json=legacy).json()['duplicate'])
+
+    def test_staff_workflows_upgrade_is_repeatable_and_keeps_existing_data(self):
+        with psycopg.connect(self.conninfo) as db:
+            before = db.execute('SELECT student_id,units FROM student_balances ORDER BY student_id').fetchall()
+            db.execute("""DROP TABLE payroll_statements,payroll_runs,teacher_account_requests,
+                cross_campus_lesson_requests,student_class_requests,enrollment_bonus_claims,
+                workbench_submission_history,workbench_pictures,workbench_submissions,
+                workbench_picture_upload_parts,workbench_picture_uploads,
+                workbench_campus_leads,workbench_month_deadlines,workbench_settings,workbench_renewal_details;
+                ALTER TABLE enrollment_records DROP COLUMN recommended_teacher_id, DROP COLUMN trial_teacher_id;
+                ALTER TABLE enrollment_records DROP COLUMN workbench_grade, DROP COLUMN workbench_contact;
+                ALTER TABLE course_fee_proposals DROP COLUMN effective_date;
+                DELETE FROM schema_migrations WHERE version IN ('runtime-staff-workflows-v1','runtime-workbench-v1')""")
+            self.assertEqual('schema_incomplete', runtime_schema.runtime_readiness(db)['status'])
+            runtime_schema.upgrade_staff_schema(db)
+            runtime_schema.upgrade_staff_schema(db)
+            self.assertEqual('ready', runtime_schema.runtime_readiness(db)['status'])
+            self.assertEqual(before, db.execute('SELECT student_id,units FROM student_balances ORDER BY student_id').fetchall())
+
+    def test_teacher_can_record_own_roster_and_correct_balance_with_revision(self):
+        from fastapi.testclient import TestClient
+        from management.runtime_api import create_app
+
+        _, _, campus_admin, _, _ = self.permission_fixture()
+        with psycopg.connect(self.conninfo) as db:
+            db.execute("""UPDATE lessons SET starts_at=900,ends_at=1600 WHERE id='lesson-a';
+                INSERT INTO students(id,org_id,name,external_ref,active)
+                    VALUES('unreviewed','org-fiction','虚构待核对学生','fiction-unreviewed',TRUE);
+                INSERT INTO student_class_enrollments
+                    VALUES('unreviewed-enrollment','org-fiction','unreviewed','class-a',0,NULL,0)""")
+        app = create_app(self.conninfo, lambda: 1000, allow_test_client=True, teacher_roster_editing=True)
+        client = TestClient(app)
+        def header(key):
+            return {'Authorization': 'Bearer ' + key}
+        teacher, other, manager = header(USER_TOKEN), header(OTHER_USER_TOKEN), header(campus_admin)
+        path = '/v1/teacher/students'
+        create = dict(class_id='class-a', name='虚构录入学生', external_ref='first-week-a',
+                      opening_units=15, command_ref='first-week-new')
+        self.assertEqual(['class-a'], [row['id'] for row in
+                         client.get(path, headers=teacher).json()['enrollment_classes']])
+        self.assertEqual(404, client.post(path, headers=other, json=create).status_code)
+        self.assertEqual(403, client.post(path, headers=manager, json=create).status_code)
+        created = client.post(path, headers=teacher, json=create)
+        self.assertEqual(201, created.status_code, created.text)
+        row = created.json()
+        student_id = row['student_id']
+        self.assertEqual(1, row['added_lessons'])
+        self.assertEqual(student_id, client.post(path, headers=teacher, json=create).json()['student_id'])
+        self.assertEqual(409, client.post(path, headers=teacher,
+                                         json=dict(create, command_ref='new-duplicate')).status_code)
+        self.assertEqual(0, self.read('SELECT count(*) AS n FROM enrollment_records')['n'])
+        self.assertEqual(0, self.read('SELECT count(*) AS n FROM enrollment_bonus_claims')['n'])
+        self.assertEqual(('missing', 0), tuple(self.read(
+            'SELECT status,revision FROM attendance_records WHERE lesson_id=%s AND student_id=%s',
+            ('lesson-a', student_id)).values()))
+        self.assertIsNone(self.read('SELECT 1 FROM attendance_records WHERE lesson_id=%s AND student_id=%s',
+                                   ('lesson-b', student_id)))
+        endpoint = path + '/' + student_id + '/balance'
+        change = dict(class_id='class-a', units=25, expected_revision=1, reason='虚构课时核对',
+                      command_ref='first-week-correction')
+        self.assertEqual(404, client.put(endpoint, headers=other, json=change).status_code)
+        self.assertEqual(403, client.put(endpoint, headers=manager, json=change).status_code)
+        self.assertEqual(404, client.put(endpoint, headers=teacher, json=dict(change, class_id='class-b')).status_code)
+        updated = client.put(endpoint, headers=teacher, json=change)
+        self.assertEqual(200, updated.status_code, updated.text)
+        self.assertEqual((25, 2), (updated.json()['units'], updated.json()['revision']))
+        self.assertTrue(client.put(endpoint, headers=teacher, json=change).json()['duplicate'])
+        self.assertEqual(409, client.put(endpoint, headers=teacher,
+                                         json=dict(change, command_ref='stale-correction')).status_code)
+        self.assertEqual((15, 25, 'teacher-a'), tuple(self.read(
+            "SELECT previous_units,units,actor_id FROM balance_ledger WHERE student_id=%s AND kind='adjustment'",
+            (student_id,)).values()))
+        prior_empty = client.get(path + '/unreviewed/class-options?class_id=class-a', headers=teacher).json()
+        self.assertIsNone(prior_empty['student']['balance_units'])
+        self.assertEqual(0, prior_empty['student']['balance_revision'])
+        reviewed = client.put(path + '/unreviewed/balance', headers=teacher,
+                              json=dict(change, expected_revision=0, units=0, command_ref='record-zero-opening'))
+        self.assertEqual(200, reviewed.status_code, reviewed.text)
+        self.assertEqual(0, reviewed.json()['units'])
+        self.assertEqual('opening', self.read("SELECT kind FROM balance_ledger WHERE student_id='unreviewed'")['kind'])
+        app.state.runtime_store.teacher_roster_editing = False
+        self.assertFalse(client.get(path, headers=teacher).json()['editing_enabled'])
+        self.assertEqual(403, client.post(path, headers=teacher, json=create).status_code)
+        self.assertEqual(403, client.put(endpoint, headers=teacher, json=change).status_code)
+
+    def test_long_absence_scopes_review_and_restore_to_one_class_and_campus(self):
+        from fastapi.testclient import TestClient
+        from management.runtime_api import create_app
+
+        north, _, admin, other_admin, reviewer = self.permission_fixture()
+        monday, week_start = self.store._weekly_period(None)
+        with psycopg.connect(self.conninfo) as db:
+            db.execute("""INSERT INTO classes(id,org_id,name,course_id,created_at,campus_id) VALUES
+                ('restored-class','org-fiction','虚构恢复班','course-a',1,%s)""", (north,))
+            db.execute("""INSERT INTO teacher_classes VALUES ('org-fiction','teacher-a','restored-class');
+                INSERT INTO student_class_enrollments VALUES('other-enrollment','org-fiction','student-a','class-b',1,NULL,1);
+                INSERT INTO lessons(id,org_id,class_id,starts_at,ends_at,state,created_at,campus_id)
+                    SELECT x.id,c.org_id,c.id,x.starts,x.ends,'scheduled',1,c.campus_id
+                    FROM (VALUES ('ended-a','class-a',300,450),('ongoing-a','class-a',500,2000),('later-a','class-a',3000,4000),
+                                 ('later-restored','restored-class',5000,6000)) x(id,class_id,starts,ends)
+                    JOIN classes c ON c.id=x.class_id;
+                INSERT INTO lesson_charge_rules VALUES ('org-fiction','later-restored',1,1,1);
+                INSERT INTO lesson_students VALUES
+                    ('org-fiction','class-a','ended-a','student-a',TRUE,1),
+                    ('org-fiction','class-a','ongoing-a','student-a',TRUE,1),
+                    ('org-fiction','class-a','later-a','student-a',TRUE,1);
+                INSERT INTO attendance_records VALUES
+                    ('org-fiction','ended-a','student-a','missing',0,NULL,1),
+                    ('org-fiction','ongoing-a','student-a','missing',0,NULL,1),
+                    ('org-fiction','later-a','student-a','missing',0,NULL,1);""")
+            for lesson, starts in [('prior-week-a', week_start-1200), ('finalized-month-a', week_start+1200)]:
+                db.execute("""INSERT INTO lessons(id,org_id,class_id,starts_at,ends_at,state,created_at,campus_id)
+                    VALUES(%s,'org-fiction','class-a',%s,%s,'scheduled',1,%s)""", (lesson, starts, starts+600, north))
+                db.execute("INSERT INTO lesson_students VALUES('org-fiction','class-a',%s,'student-a',TRUE,1)", (lesson,))
+                db.execute("INSERT INTO attendance_records VALUES('org-fiction',%s,'student-a','missing',0,NULL,1)", (lesson,))
+            db.execute("""INSERT INTO teaching_fee_reviews VALUES
+                ('org-fiction','closed-month',%s,'month','1969-12-01','settled',1,'{}','admin-a',1,'虚构已结算')""", (north,))
+        self.store.teacher_correction(USER_TOKEN, 'lesson-a', 'makeup', correction('old-attendance'))
+        client = TestClient(create_app(self.conninfo, self.store.clock, allow_test_client=True))
+        token = lambda value: {'Authorization': 'Bearer ' + value}
+        teacher, campus, other = token(USER_TOKEN), token(admin), token(other_admin)
+        teacher_path, admin_path = '/v1/teacher/long-absence-requests', '/v1/admin/long-absences'
+        data = dict(student_id='student-a', class_id='class-a', reason='虚构暂停本班课程', command_ref='long-absence')
+        self.assertEqual(404, client.post(teacher_path, headers=token(OTHER_USER_TOKEN), json=data).status_code)
+        self.assertEqual(403, client.get(admin_path, headers=teacher).status_code)
+        self.assertEqual(403, client.get(admin_path, headers=token(reviewer)).status_code)
+        created = client.post(teacher_path, headers=teacher, json=data)
+        self.assertEqual(201, created.status_code, created.text)
+        request_id = created.json()['id']
+        self.assertTrue(client.post(teacher_path, headers=teacher, json=data).json()['duplicate'])
+        self.assertEqual([request_id], [row['id'] for row in client.get(teacher_path, headers=teacher).json()['items']])
+        self.assertEqual([], client.get(admin_path, headers=other).json()['items'])
+        self.assertEqual('pending', client.get(admin_path, headers=campus).json()['items'][0]['status'])
+        self.assertEqual(['class-a'], [r['class_id'] for r in self.store.teacher_students(USER_TOKEN)['items']])
+        path = admin_path+'/'+request_id
+        decision = dict(action='approved', reason='虚构审核通过')
+        self.assertEqual(404, client.put(path, headers=other, json=decision).status_code)
+        approved = client.put(path, headers=campus, json=decision)
+        self.assertEqual(200, approved.status_code, approved.text)
+        self.assertEqual('approved', approved.json()['status'])
+        self.assertEqual(monday.isoformat(), approved.json()['effective_week_start'])
+        self.assertEqual((3, 1, 1), (approved.json()['removed_rosters'], approved.json()['retained_processed_rosters'],
+                                    approved.json()['retained_finalized_rosters']))
+        self.assertTrue(client.put(path, headers=campus, json=decision).json()['duplicate'])
+        self.assertEqual([], self.store.teacher_students(USER_TOKEN)['items'])
+        self.assertIn('student-a', [r['student_id'] for r in self.store.teacher_students(OTHER_USER_TOKEN)['items']])
+        self.assertEqual(0, self.read("SELECT count(*) AS n FROM lesson_students WHERE lesson_id IN ('ended-a','later-a','ongoing-a')")['n'])
+        self.assertEqual(2, self.read("""SELECT count(*) AS n FROM lesson_students
+            WHERE lesson_id IN ('prior-week-a','finalized-month-a')""")['n'])
+        self.assertEqual('arrived', self.read("SELECT status FROM attendance_records WHERE lesson_id='lesson-a'")['status'])
+        self.assertEqual({'class-a', 'restored-class'},
+                         {r['id'] for r in client.get(path+'/restore-options', headers=campus).json()['items']})
+        restore = dict(class_id='restored-class', command_ref='restore-long-absence')
+        self.assertEqual(404, client.post(path+'/restore', headers=other, json=restore).status_code)
+        self.assertEqual(422, client.post(path+'/restore', headers=campus, json=dict(restore, class_id='class-b')).status_code)
+        restored = client.post(path+'/restore', headers=campus, json=restore)
+        self.assertEqual(200, restored.status_code, restored.text)
+        self.assertEqual((1, 'restored'), (restored.json()['added_future_count'], restored.json()['status']))
+        self.assertTrue(client.post(path+'/restore', headers=campus, json=restore).json()['duplicate'])
+        self.assertEqual(['restored-class'], [r['class_id'] for r in self.store.teacher_students(USER_TOKEN)['items']])
+        self.assertEqual('missing', self.read("SELECT status FROM attendance_records WHERE lesson_id='later-restored'")['status'])
+        self.assertEqual(9, self.read("SELECT units FROM student_balances WHERE student_id='student-a'")['units'])
+
+        last_class = dict(data, student_id='student-b', class_id='class-b', command_ref='last-class')
+        other_teacher = token(OTHER_USER_TOKEN)
+        last_id = client.post(teacher_path, headers=other_teacher, json=last_class).json()['id']
+        last_path = admin_path+'/'+last_id
+        self.assertEqual(200, client.put(last_path, headers=other, json=decision).status_code)
+        self.assertFalse(self.read("SELECT active FROM students WHERE id='student-b'")['active'])
+        activated = client.post(last_path+'/restore', headers=other,
+                                json=dict(class_id='class-b', command_ref='resume-last'))
+        self.assertEqual(200, activated.status_code, activated.text)
+        self.assertTrue(self.read("SELECT active FROM students WHERE id='student-b'")['active'])
+        self.assertEqual(10, self.read("SELECT units FROM student_balances WHERE student_id='student-b'")['units'])
+
+    def test_teacher_class_change_approval_preserves_existing_balance_and_attendance(self):
+        north, _, campus_admin, other, _ = self.permission_fixture()
+        with psycopg.connect(self.conninfo) as db:
+            db.execute("INSERT INTO classes(id,org_id,name,course_id,created_at,campus_id) VALUES"
+                       "('upgraded','org-fiction','虚构进阶班','course-a',1,%s)", (north,))
+        options = self.store.teacher_student_options(USER_TOKEN, 'student-a', 'class-a')
+        self.assertEqual(['upgraded'], [item['id'] for item in options['classes']])
+        self.assertEqual(10, options['student']['balance_units'])
+        self.assert_problem(404, 'teacher_student_scope', self.store.teacher_student_options,
+                            USER_TOKEN, 'student-b', 'class-b')
+        data = {'student_id': 'student-a', 'source_class_id': 'class-a', 'target_class_id': 'upgraded',
+                'expected_version': 0, 'kind': 'promotion', 'reason': '虚构进阶', 'command_ref': 'promote'}
+        self.assert_problem(422, 'target_class_unavailable', self.store.request_student_class_change,
+                            USER_TOKEN, dict(data, target_class_id='class-b'))
+        request = self.store.request_student_class_change(USER_TOKEN, data)
+        self.assertTrue(self.store.request_student_class_change(USER_TOKEN, data)['duplicate'])
+        self.assertEqual('pending', self.store.student_class_requests(USER_TOKEN, staff=False)['items'][0]['status'])
+        self.assertEqual([], self.store.student_class_requests(other, staff=True)['items'])
+        decision = {'action': 'approved', 'reason': '虚构校区确认'}
+        self.assert_problem(404, 'campus_scope', self.store.decide_student_class_request, other, request['id'], decision)
+        self.assertEqual('approved', self.store.decide_student_class_request(campus_admin, request['id'], decision)['status'])
+        self.assertEqual('upgraded', self.read("SELECT class_id FROM student_class_enrollments "
+                                             "WHERE student_id='student-a' AND left_at IS NULL")['class_id'])
+        self.assertEqual(1, self.read("SELECT count(*) AS n FROM attendance_records WHERE lesson_id='lesson-a'")['n'])
+        self.assertEqual(10, self.read("SELECT units FROM student_balances WHERE student_id='student-a'")['units'])
+
+    def test_cross_campus_substitute_requires_two_campuses_and_keeps_lesson_campus(self):
+        north, _, host, teacher_campus_admin, reviewer = self.permission_fixture()
+        with psycopg.connect(self.conninfo) as db:
+            db.execute("UPDATE lessons SET starts_at=2000,ends_at=7400 WHERE id='lesson-a'")
+        data = {'teacher_id': 'teacher-b', 'expected_version': 0, 'reason': '虚构跨校代课', 'command_ref': 'cross'}
+        self.assert_problem(409, 'cross_campus_confirmation_required', self.store.admin_substitute_lesson,
+                            ORGANIZATION_ADMIN_TOKEN, 'lesson-a', data)
+        self.assertEqual(['teacher-b'], [row['id'] for row in
+                         self.store.cross_campus_teacher_options(host, 'lesson-a')['items']])
+        requested = self.store.request_cross_campus_lesson(host, 'lesson-a', data)
+        self.assertTrue(self.store.request_cross_campus_lesson(host, 'lesson-a', data)['duplicate'])
+        self.assertFalse(self.store.cross_campus_lesson_requests(host)['items'][0]['can_decide'])
+        self.assertTrue(self.store.cross_campus_lesson_requests(teacher_campus_admin)['items'][0]['can_decide'])
+        decision = {'action': 'approved', 'reason': '对方校区虚构确认'}
+        self.assert_problem(404, 'campus_scope', self.store.decide_cross_campus_lesson, host, requested['id'], decision)
+        self.store.decide_cross_campus_lesson(teacher_campus_admin, requested['id'], decision)
+        self.assertEqual(north, self.read("SELECT campus_id FROM lessons WHERE id='lesson-a'")['campus_id'])
+        self.store.clock = lambda: 7500
+        self.store.teacher_correction(OTHER_USER_TOKEN, 'lesson-a', 'makeup', correction('cross-checkin'))
+        data = self.store.staff_performance(reviewer, 'week', '1970-01-01')
+        rows = {item['id']: item for item in data['items']}
+        lesson = next(item for item in rows['teacher-b']['lessons'] if item['id']=='lesson-a')
+        self.assertEqual((1, 1, 300), (lesson['expected_count'], lesson['arrived_count'], lesson['total_cents']))
+        self.assertFalse(any(item['id']=='lesson-a' for item in rows['teacher-a']['lessons']))
+
+    def test_enrollment_records_both_teachers_and_campus_account_creation_requires_approval(self):
+        north, _, campus_admin, other, _ = self.permission_fixture()
+        enrollment = dict(self.enrollment_data(), class_id='class-a')
+        self.assert_problem(422, 'enrollment_teachers_required', self.store.admin_create_student, campus_admin, enrollment)
+        self.store.admin_create_student(campus_admin, dict(enrollment, recommended_teacher_id='teacher-a',
+                                                          trial_teacher_id='teacher-a'))
+        item = self.store.admin_monthly_report(campus_admin, '1970-01')['enrollments'][0]
+        self.assertEqual(('虚构教师甲', '虚构教师甲'), (item['recommended_teacher_name'], item['trial_teacher_name']))
+        self.assert_problem(403, 'admin_required', self.store.admin_create_account, campus_admin,
+                            self.account_data(campus_id=north))
+        request = self.store.request_teacher_account(campus_admin, dict(login='requested.teacher',
+            display_name='虚构申请教师', reason='虚构开户', command_ref='teacher-account'))
+        self.assertEqual([], self.store.teacher_account_requests(other)['items'])
+        decision = {'action': 'approved', 'reason': '核对虚构开户信息', 'password': '123456'}
+        self.assert_problem(403, 'account_admin_required', self.store.decide_teacher_account_request,
+                            campus_admin, request['id'], decision)
+        created = self.store.decide_teacher_account_request(ORGANIZATION_ADMIN_TOKEN, request['id'], decision)
+        self.assertEqual(north, self.read("SELECT campus_id FROM teacher_campuses WHERE user_id=%s",
+                                          (created['user_id'],))['campus_id'])
+        token = self.store.login('', 'requested.teacher', '123456', 'test-account-request')['access_token']
+        self.assertEqual(['teacher'], self.store.me(token)['roles'])
+
+    def test_payroll_publishes_fixed_monthly_statements_and_new_rate_applies_by_lesson_date(self):
+        _, _, campus_admin, _, reviewer = self.permission_fixture()
+        data = {'rate_cents': 900, 'expected_version': 0, 'effective_date': '1970-01-02',
+                'reason': '虚构新费率', 'command_ref': 'scheduled-rate'}
+        self.store.admin_set_course_teaching_fee(ORGANIZATION_ADMIN_TOKEN, 'course-a', data)
+        with psycopg.connect(self.conninfo) as db:
+            db.execute("UPDATE lessons SET ends_at=5500 WHERE id='lesson-a'")
+            db.execute("UPDATE lessons SET ends_at=5500 WHERE id='lesson-b'")
+            db.execute('UPDATE auth_sessions SET expires_at=9000000')
+        self.store.clock = lambda: 6000
+        self.store.teacher_correction(USER_TOKEN, 'lesson-a', 'makeup', correction('salary-checkin'))
+        self.store.clock = lambda: 3000000
+        preview = self.store.payroll_preview(reviewer, '1970-01')
+        item = next(row for row in preview['items'] if row['id']=='teacher-a')
+        self.assertEqual(300, item['total_cents'])
+        self.assertEqual(1, item['lessons'][0]['expected_count'])
+        request = {'month': '1970-01', 'source_digest': preview['source_digest'], 'command_ref': 'salary-publish',
+                   'adjustments': [{'teacher_id': 'teacher-a', 'cents': 200, 'reason': '虚构奖金'}]}
+        self.assert_problem(403, 'payroll_reviewer_required', self.store.publish_payroll, ADMIN_TOKEN, request)
+        self.assert_problem(409, 'payroll_changed', self.store.publish_payroll,
+                            reviewer, dict(request, source_digest='0'*64))
+        self.assertEqual(500, self.store.publish_payroll(reviewer, request)['total_cents'])
+        self.assertTrue(self.store.publish_payroll(reviewer, request)['duplicate'])
+        self.assertEqual([], self.store.payroll_statements(campus_admin)['items'])
+        self.assertEqual(2, len(self.store.payroll_statements(ADMIN_TOKEN)['items']))
+        self.assertEqual(['teacher-a'], [row['teacher_id'] for row in self.store.payroll_statements(USER_TOKEN)['items']])
+        self.assertEqual(['teacher-b'], [row['teacher_id'] for row in self.store.payroll_statements(OTHER_USER_TOKEN)['items']])
+        self.assertEqual(500, self.store.payroll_statements(USER_TOKEN)['total_cents'])
+
+    def test_workbench_teacher_privacy_deadlines_kpi_and_return(self):
+        import base64
+        from fastapi.testclient import TestClient
+        from management.runtime_api import create_app
+        _, _, campus, _, reviewer = self.permission_fixture()
+        clock = [int(datetime.fromisoformat('2026-11-24T21:00:00+08:00').timestamp())]
+        with psycopg.connect(self.conninfo) as db:
+            db.execute('UPDATE auth_sessions SET expires_at=%s', (clock[0] + 60 * 86400,))
+        app = create_app(self.conninfo, lambda: clock[0], allow_test_client=True)
+        client = TestClient(app)
+        def headers(token):
+            return {'Authorization': 'Bearer ' + token}
+        date = '2026-11-24'
+        form_path = '/v1/workbench/forms'
+        teacher, other = headers(USER_TOKEN), headers(OTHER_USER_TOKEN)
+        reviewer_headers, campus_headers = headers(reviewer), headers(campus)
+        result = client.get('/v1/workbench?date=' + date, headers=teacher)
+        self.assertEqual(200, result.status_code, result.text)
+        self.assertEqual({'feedback', 'teacher_month', 'teacher_plan'},
+                         {item['kind'] for item in result.json()['tasks']})
+        feedback_task = next(item for item in result.json()['tasks'] if item['kind']=='feedback')
+        self.assertEqual('2026-11-16', feedback_task['period'])
+        self.assertTrue(feedback_task['editable'])
+        payload = dict(kind='feedback', period=feedback_task['period'], revision=0, action='submitted', rows=[{}])
+        self.assertEqual(422, client.put(form_path, headers=teacher, json=payload).status_code)
+        first = b'\x89PNG\r\n\x1a\n' + b'x' * (512 * 1024 - 8)
+        last = b'fiction'
+        upload = '/v1/workbench/feedback-upload'
+        upload_id = 'c' * 32
+        part = dict(upload_id=upload_id, part=0, part_count=3, content=base64.b64encode(first).decode())
+        self.assertEqual(200, client.put(upload, headers=teacher, json=part).status_code)
+        self.assertEqual(200, client.put(upload, headers=teacher, json=part).status_code)
+        self.assertEqual(422, client.put(form_path, headers=teacher, json=dict(payload, upload_ids=[upload_id])).status_code)
+        self.assertEqual(200, client.put(upload, headers=teacher, json=dict(part, part=1)).status_code)
+        self.assertEqual(200, client.put(upload, headers=teacher, json=dict(part, part=2,
+                                         content=base64.b64encode(last).decode())).status_code)
+        self.assertEqual(422, client.put(form_path, headers=other, json=dict(payload, upload_ids=[upload_id])).status_code)
+        saved = client.put(form_path, headers=teacher, json=dict(payload, upload_ids=[upload_id]))
+        self.assertEqual(200, saved.status_code, saved.text)
+        submission = saved.json()
+        query = form_path + '?date=' + date + '&id=' + submission['id']
+        picture = client.get(query, headers=reviewer_headers).json()['pictures'][0]
+        asset = form_path + '/' + submission['id'] + '/pictures/' + picture
+        for unauthorized in (other, campus_headers, headers(ADMIN_TOKEN)):
+            self.assertEqual(404, client.get(query, headers=unauthorized).status_code)
+            self.assertEqual(404, client.get(asset, headers=unauthorized).status_code)
+        self.assertEqual(first + first + last, client.get(asset, headers=reviewer_headers).content)
+        self.assertEqual(0, self.read('SELECT count(*) AS n FROM workbench_picture_uploads')['n'])
+        path = form_path + '/' + submission['id'] + '/decision'
+        result = client.put(path, headers=reviewer_headers,
+                            json=dict(revision=submission['revision'], action='returned', note='请补这一周的截图'))
+        self.assertEqual(200, result.status_code, result.text)
+        clock[0] = int(datetime.fromisoformat('2026-11-25T00:00:00+08:00').timestamp())
+        self.assertEqual(409, client.put(form_path, headers=other, json=dict(payload, upload_ids=[upload_id])).status_code)
+        returned = client.get(query, headers=teacher).json()
+        self.assertTrue(returned['editable'])
+        self.assertEqual('请补这一周的截图', returned['note'])
+        retry = client.put(form_path, headers=teacher, json=dict(payload, revision=returned['revision'],
+                                                                picture_ids=[picture]))
+        self.assertEqual(200, retry.status_code, retry.text)
+        old_form = dict(kind='kpi', period=date, revision=0, action='submitted',
+                        rows=[{'teacher': '虚构教师甲', 'score': '93.5'}])
+        self.assertEqual(422, client.put(form_path, headers=reviewer_headers, json=old_form).status_code)
+
+    def test_workbench_feedback_accepts_large_batches_preserves_bytes_and_reopens_draft(self):
+        import base64
+        from fastapi.testclient import TestClient
+        from management.runtime_api import create_app
+        from management.runtime_workbench import IMAGE_PART_LIMIT
+
+        now = int(datetime.fromisoformat('2026-12-01T16:00:00+08:00').timestamp())
+        with psycopg.connect(self.conninfo) as db:
+            db.execute('UPDATE auth_sessions SET expires_at=%s', (now + 3600,))
+        client = TestClient(create_app(self.conninfo, lambda: now, allow_test_client=True))
+        headers = {'Authorization': 'Bearer ' + USER_TOKEN, 'X-Workbench-Role': 'teacher'}
+        upload_url = '/v1/workbench/feedback-upload'
+        form_url = '/v1/workbench/forms'
+        base = dict(kind='feedback', period='2026-11-23', revision=0, action='draft', rows=[{}])
+        draft = client.put(form_url, headers=headers, json=base)
+        self.assertEqual(200, draft.status_code, draft.text)
+        submission = draft.json()['id']
+        bad = dict(upload_id='0'*32, part=0, part_count=1, content=base64.b64encode(b'bad').decode())
+        self.assertEqual('workbench_picture_type', client.put(upload_url, headers=headers, json=bad).json()['error']['code'])
+        png = b'\x89PNG\r\n\x1a\n'
+        large = png + b'x' * (IMAGE_PART_LIMIT * 4) + b'last part'
+        upload_ids = []
+        for index, picture in enumerate([large] + [png + bytes([n]) for n in range(16)], start=1):
+            upload_id = f'{index:032x}'
+            parts = [picture[offset:offset+IMAGE_PART_LIMIT] for offset in range(0,len(picture),IMAGE_PART_LIMIT)]
+            for part, content in enumerate(parts):
+                message = dict(upload_id=upload_id, part=part, part_count=len(parts), content=base64.b64encode(content).decode())
+                reply = client.put(upload_url, headers=headers, json=message)
+                self.assertEqual(200, reply.status_code, reply.text)
+            upload_ids.append(upload_id)
+        saved = client.put(form_url, headers=headers, json=dict(base, revision=1, upload_ids=upload_ids))
+        self.assertEqual(200, saved.status_code,saved.text)
+        query = form_url + '?date=2026-12-01&id=' + submission
+        pictures = client.get(query, headers=headers).json()['pictures']
+        self.assertEqual(17, len(pictures))
+        asset_url = f'{form_url}/{submission}/pictures/{pictures[0]}'
+        self.assertEqual(large, client.get(asset_url, headers=headers).content)
+        kept = client.put(form_url, headers=headers, json=dict(base, revision=2,picture_ids=pictures))
+        self.assertEqual(200, kept.status_code, kept.text)
+        cleared = client.put(form_url, headers=headers, json=dict(base,revision=3))
+        self.assertEqual(200, cleared.status_code,cleared.text)
+        self.assertEqual([], client.get(query, headers=headers).json()['pictures'])
+        self.assertEqual(404, client.get(asset_url, headers=headers).status_code)
+        self.assertEqual(0, self.read('SELECT count(*) AS n FROM workbench_picture_uploads')['n'])
+
+    def test_workbench_feedback_defaults_to_previous_week_and_closes_after_tuesday(self):
+        _, _, _, _, reviewer = self.permission_fixture()
+        tz = datetime.fromisoformat('2026-12-01T00:00:00+08:00').tzinfo
+        clock = [int(datetime.fromisoformat('2026-12-01T23:59:59+08:00').timestamp())]
+        with psycopg.connect(self.conninfo) as db:
+            db.execute('UPDATE auth_sessions SET expires_at=%s', (clock[0]+8*86400,))
+        self.store.clock = lambda: clock[0]
+
+        def task(token, day, kind):
+            return next(row for row in self.store.workbench_overview(token,day)['tasks'] if row['kind']==kind)
+
+        teacher = task(USER_TOKEN,'2026-12-01','feedback')
+        self.assertEqual('2026-11-23',teacher['period'])
+        self.assertTrue(teacher['editable'])
+        self.assertEqual('2026-11-30T00:00:00+08:00',datetime.fromtimestamp(teacher['opens_at'],tz).isoformat())
+        self.assertEqual('2026-12-02T00:00:00+08:00',datetime.fromtimestamp(teacher['deadline'],tz).isoformat())
+        premature = self.store.workbench_form(USER_TOKEN,'feedback','2026-11-30')
+        self.assertFalse(premature['editable'])
+
+        clock[0] += 1
+        self.assertFalse(task(USER_TOKEN,'2026-12-02','feedback')['editable'])
+        statistics = task(reviewer,'2026-12-02','feedback_statistics')
+        self.assertEqual('2026-11-23',statistics['period'])
+        self.assertTrue(statistics['editable'])
+        receipt = self.store.save_workbench_form(reviewer,dict(kind='feedback_statistics',
+            period=statistics['period'],revision=0,action='submitted',picture_ids=[],rows=[
+                dict(teacher='虚构老师',group_feedback='2',absence_contact='是',private_feedback='1')]))
+        form = self.store.workbench_form(reviewer,'','2026-12-02',receipt['id'])
+        self.assertEqual('2026-11-23',form['period'])
+
+        training = task(reviewer,'2026-12-02','training')
+        self.assertEqual('2026-11-23',training['period'])
+        self.assertTrue(training['editable'])
+        self.assertIsNone(training['deadline'])
+        receipt = self.store.save_workbench_form(reviewer,dict(kind='training',period=training['period'],
+            revision=0,action='submitted',picture_ids=[],rows=[
+                dict(trainer='虚构讲师',topic='培训主题',date='2026-11-28',total='1')]))
+        form = self.store.workbench_form(reviewer,'','2026-12-02',receipt['id'])
+        self.assertEqual('2026-11-23',form['period'])
+        self.assertEqual('2026-11-28',form['rows'][0]['date'])
+
+        clock[0] = int(datetime.fromisoformat('2026-12-07T00:00:00+08:00').timestamp())
+        monday = task(USER_TOKEN,'2026-12-07','feedback')
+        self.assertEqual('2026-11-30',monday['period'])
+        self.assertTrue(monday['editable'])
+        self.assertEqual('2026-11-30',task(reviewer,'2026-12-07','training')['period'])
+
+    @staticmethod
+    def kpi_workbook(teachers, template=None):
+        from io import BytesIO
+        from xml.etree import ElementTree as ET
+        from zipfile import ZIP_DEFLATED, ZipFile
+        from management.runtime_kpi import WORKBOOK_NS
+
+        template = template or Path(__file__).resolve().parents[1] / 'management/web/kpi-template.xlsx'
+        labels = ('登录账号','KPI分数','考核档','排名','营收目标完成率','招生','校区KPI平均分')
+        columns = dict(zip(labels, 'ABCDEFG'))
+        worksheet = 'xl/worksheets/sheet1.xml'
+        style_path = 'xl/styles.xml'
+        ns = '{' + WORKBOOK_NS + '}'
+        output = BytesIO()
+        with ZipFile(template) as source, ZipFile(output, 'w', ZIP_DEFLATED) as target:
+            sheet = ET.fromstring(source.read(worksheet))
+            styles = ET.fromstring(source.read(style_path))
+            cell_styles = styles.find(ns + 'cellXfs')
+            percent_style = str(len(cell_styles))
+            ET.SubElement(cell_styles, ns + 'xf', {'numFmtId': '10'})
+            cell_styles.set('count', str(len(cell_styles)))
+            sheetdata = sheet.find(ns + 'sheetData')
+            sheetdata.clear()
+            header = ET.SubElement(sheetdata, ns + 'row', {'r': '1'})
+            for label, column in columns.items():
+                cell = ET.SubElement(header, ns + 'c', {'r': column + '1', 't': 'inlineStr'})
+                ET.SubElement(ET.SubElement(cell, ns + 'is'), ns + 't').text = label
+            for index, values in enumerate(teachers, 2):
+                row = ET.SubElement(sheetdata, ns + 'row', {'r': str(index)})
+                for label, value in zip(('登录账号','KPI分数','考核档','排名','招生'), values):
+                    cell = ET.SubElement(row, ns + 'c', {'r': columns[label] + str(index), 't': 'inlineStr'})
+                    ET.SubElement(ET.SubElement(cell, ns + 'is'), ns + 't').text = value
+                if len(values) > 5:
+                    cell = ET.SubElement(row, ns + 'c', {'r': columns['营收目标完成率'] + str(index), 's': percent_style})
+                    ET.SubElement(cell, ns + 'v').text = values[5]
+                if len(values) > 6 and '校区KPI平均分' in columns:
+                    cell = ET.SubElement(row, ns + 'c', {'r': columns['校区KPI平均分'] + str(index), 't': 'inlineStr'})
+                    ET.SubElement(ET.SubElement(cell, ns + 'is'), ns + 't').text = values[6]
+            updates = {worksheet: ET.tostring(sheet), style_path: ET.tostring(styles)}
+            for filename in source.namelist():
+                target.writestr(filename, updates.get(filename) or source.read(filename))
+        return output.getvalue()
+
+    @staticmethod
+    def kpi_sample_workbook(template, details, rankings):
+        from io import BytesIO
+        from xml.etree import ElementTree as ET
+        from zipfile import ZIP_DEFLATED, ZipFile
+        from management.runtime_kpi import WORKBOOK_NS
+
+        ns = '{' + WORKBOOK_NS + '}'
+        output = BytesIO()
+        worksheet = 'xl/worksheets/sheet1.xml'
+        with ZipFile(BytesIO(template)) as source, ZipFile(output, 'w', ZIP_DEFLATED) as target:
+            sheet = ET.fromstring(source.read(worksheet))
+            sheetdata = sheet.find(ns + 'sheetData')
+            for row in list(sheetdata)[2:]:
+                sheetdata.remove(row)
+            for number, (detail, ranking) in enumerate(zip(details, rankings, strict=True), 3):
+                row = ET.SubElement(sheetdata, ns + 'row', {'r': str(number)})
+                for column, value in {**detail, **ranking}.items():
+                    cell = ET.SubElement(row, ns + 'c', {'r': column + str(number), 't': 'inlineStr'})
+                    ET.SubElement(ET.SubElement(cell, ns + 'is'), ns + 't').text = value
+            merges = sheet.find(ns + 'mergeCells')
+            if len(details) > 1 and 'B' not in details[1]:
+                ET.SubElement(merges, ns + 'mergeCell', {'ref': 'B3:B4'})
+                ET.SubElement(merges, ns + 'mergeCell', {'ref': 'D3:D4'})
+            merges.set('count', str(len(merges)))
+            for filename in source.namelist():
+                target.writestr(filename, ET.tostring(sheet) if filename == worksheet else source.read(filename))
+        return output.getvalue()
+
+    def test_kpi_sample_combines_records_by_teacher_without_mixing_campus_results(self):
+        from fastapi.testclient import TestClient
+        from management.runtime_api import XLSX_TYPE, create_app
+
+        north, south, _, _, reviewer = self.permission_fixture()
+        now = int(datetime.fromisoformat('2026-11-26T12:00:00+08:00').timestamp())
+        with psycopg.connect(self.conninfo) as db:
+            db.execute('UPDATE auth_sessions SET expires_at=%s', (now + 86400,))
+            db.execute("""INSERT INTO users VALUES
+                ('teacher-c','org-fiction','fiction-teacher-c','虚构教师丙',TRUE,1,FALSE),
+                ('teacher-d','org-fiction','fiction-teacher-d','虚构教师甲',TRUE,1,FALSE);
+                INSERT INTO roles VALUES('org-fiction','teacher-c','teacher'),('org-fiction','teacher-d','teacher');""")
+            db.execute("INSERT INTO teacher_campuses VALUES('org-fiction','teacher-c',%s),('org-fiction','teacher-d',%s)",
+                       (north, south))
+        client = TestClient(create_app(self.conninfo, lambda: now, allow_test_client=True))
+        reviewer_headers = {'Authorization': 'Bearer ' + reviewer}
+        route = '/v1/workbench/kpi'
+        template = client.get(route + '-template', headers=reviewer_headers).content
+        details = [
+            {'A':'1', 'B':'虚构北校区', 'C':'虚构教师甲', 'D':'19.47%', 'S':'70', 'T':'999'},
+            {'A':'2', 'C':'虚构教师丙', 'S':'80'},
+            {'A':'3', 'B':'虚构南校区', 'C':'虚构教师乙', 'S':'84'},
+        ]
+        rankings = [
+            {'V':'1', 'W':'A', 'X':'100\u200b', 'Y':'虚构南校区', 'Z':'虚构教师乙'},
+            {'V':'2', 'W':'B', 'X':'94\u200b', 'Y':'虚构北校区', 'Z':'虚构教师丙'},
+            {'V':'3', 'W':'B', 'X':'87\u200b', 'Y':'虚构北校区', 'Z':'虚构教师甲'},
+        ]
+
+        def upload(ranking):
+            return client.put(route + '-import?month=2026-10',
+                              content=self.kpi_sample_workbook(template, details, ranking),
+                              headers=dict(reviewer_headers, **{'Content-Type': XLSX_TYPE}))
+
+        mismatched = [dict(rankings[0], Y='虚构北校区'), *rankings[1:]]
+        self.assertEqual(422, upload(mismatched).status_code)
+        response = upload(rankings)
+        self.assertEqual(200, response.status_code, response.text)
+        draft = response.json()
+        self.assertEqual('detail_and_ranking', draft['layout'])
+        self.assertEqual(['87', '94', '100'], [item['values'][0] for item in draft['items']])
+        self.assertEqual(['75.00', '75.00', '84.00'], [item['campus_average'] for item in draft['items']])
+        self.assertEqual([2, 1, 0], [item['ranking_position'] for item in draft['items']])
+        self.assertEqual('19.47%', draft['items'][1]['values'][3])
+        image_headers = dict(reviewer_headers, **{'Content-Type': 'image/jpeg'})
+        north_image, south_image = b'\xff\xd8\xffnorth\xff\xd9', b'\xff\xd8\xffsouth\xff\xd9'
+        for campus_id, image in ((north, north_image), (south, south_image)):
+            self.assertEqual(200, client.put(route + '-campus-image',
+                params={'draft': draft['draft_id'], 'campus': campus_id}, content=image, headers=image_headers).status_code)
+        self.assertEqual(200, client.put(route + '-publish', params={'draft': draft['draft_id']},
+            content=north_image, headers=image_headers).status_code)
+        teacher_headers = {'Authorization': 'Bearer ' + USER_TOKEN}
+        result = client.get(route, headers=teacher_headers).json()
+        self.assertEqual('75.00', result['image_scope']['average_score'])
+        self.assertEqual('87', result['personal']['result']['values'][0])
+        self.assertNotIn('虚构教师乙', str(result))
+        self.assertEqual(north_image, client.get(route + '-image',
+            params={'month': '2026-10', 'revision': 1, 'campus': south}, headers=teacher_headers).content)
+
+    def test_kpi_matches_campus_admin_without_teacher_role_and_reads_selected_campus(self):
+        from fastapi.testclient import TestClient
+        from management.runtime_api import XLSX_TYPE, create_app
+
+        north, south, campus_admin, other_admin, reviewer = self.permission_fixture()
+        now = int(datetime.fromisoformat('2026-11-26T12:00:00+08:00').timestamp())
+        with psycopg.connect(self.conninfo) as db:
+            db.execute('UPDATE auth_sessions SET expires_at=%s', (now + 86400,))
+            db.execute("""INSERT INTO campus_admin_additional_access(org_id,user_id,campus_id)
+                SELECT org_id,id,%s FROM users WHERE login='north-admin'""", (south,))
+        client = TestClient(create_app(self.conninfo, lambda: now, allow_test_client=True))
+        reviewer_headers = {'Authorization': 'Bearer ' + reviewer}
+        route = '/v1/workbench/kpi'
+        template = client.get(route + '-template', headers=reviewer_headers).content
+        details = [
+            {'A':'1', 'B':'虚构北校区', 'C':'north-admin', 'S':'70'},
+            {'A':'2', 'B':'虚构南校区', 'C':'north-admin', 'S':'80'},
+        ]
+        rankings = [
+            {'V':'1', 'W':'A', 'X':'91', 'Y':'虚构南校区', 'Z':'north-admin'},
+            {'V':'2', 'W':'B', 'X':'85', 'Y':'虚构北校区', 'Z':'north-admin'},
+        ]
+        xlsx_headers = dict(reviewer_headers, **{'Content-Type': XLSX_TYPE})
+        legacy = client.put(route + '-import?month=2026-09', headers=xlsx_headers,
+                            content=self.kpi_workbook([('north-admin','94','A','1','9')]))
+        self.assertEqual(200, legacy.status_code, legacy.text)
+        self.assertEqual([north], [item['campus_id'] for item in legacy.json()['items']])
+        response = client.put(route + '-import?month=2026-10', headers=xlsx_headers,
+                              content=self.kpi_sample_workbook(template, details, rankings))
+        self.assertEqual(200, response.status_code, response.text)
+        draft_id = response.json()['draft_id']
+        self.assertEqual([north, south], [item['campus_id'] for item in response.json()['items']])
+        mismatched = self.kpi_sample_workbook(template,
+            [dict(details[0], C='未知甲'), dict(details[1], C='未知乙')],
+            [dict(rankings[0], Z='未知乙'), dict(rankings[1], Z='未知甲')])
+        errors = client.put(route + '-import?month=2026-10', headers=xlsx_headers, content=mismatched)
+        self.assertEqual(422, errors.status_code)
+        self.assertEqual('kpi_account', errors.json()['error']['code'])
+        self.assertIn('第 3 行', errors.json()['error']['message'])
+        self.assertIn('第 4 行', errors.json()['error']['message'])
+        image_headers = dict(reviewer_headers, **{'Content-Type': 'image/jpeg'})
+        north_image, south_image = b'\xff\xd8\xffnorth\xff\xd9', b'\xff\xd8\xffsouth\xff\xd9'
+        for campus_id, image in ((north, north_image), (south, south_image)):
+            result = client.put(route + '-campus-image', params={'draft': draft_id, 'campus': campus_id},
+                                content=image, headers=image_headers)
+            self.assertEqual(200, result.status_code, result.text)
+        self.assertEqual(200, client.put(route + '-publish', params={'draft': draft_id},
+            content=north_image, headers=image_headers).status_code)
+
+        def view_as(token, campus_id):
+            return {'Authorization': 'Bearer ' + token, 'X-Workbench-Role': 'campus_admin',
+                    'X-Workbench-Campus': campus_id}
+
+        image_route = route + '-image?month=2026-10&revision=1'
+        north_view, south_view = view_as(campus_admin, north), view_as(campus_admin, south)
+        for headers, score, image in ((north_view, '85', north_image), (south_view, '91', south_image)):
+            result = client.get(route, headers=headers).json()
+            self.assertTrue(result['can_view_personal'])
+            self.assertFalse(result['is_teacher'])
+            self.assertFalse(result['can_publish'])
+            self.assertEqual(score, result['personal']['result']['values'][0])
+            self.assertEqual(image, client.get(image_route, headers=headers).content)
+        forbidden = view_as(other_admin, north)
+        self.assertEqual(403, client.get(route, headers=forbidden).status_code)
+        self.assertEqual(403, client.get(image_route, headers=forbidden).status_code)
+        self.assertIsNone(client.get(route, headers=view_as(other_admin, south)).json()['personal'])
+
+    def test_kpi_keeps_confirmed_former_staff_in_only_the_correct_campus_and_month(self):
+        from fastapi.testclient import TestClient
+        from management.runtime_api import XLSX_TYPE, create_app
+
+        north, south, _, _, reviewer = self.permission_fixture()
+        now = int(datetime.fromisoformat('2026-11-26T12:00:00+08:00').timestamp())
+        with psycopg.connect(self.conninfo) as db:
+            db.execute('UPDATE auth_sessions SET expires_at=%s', (now + 86400,))
+            db.execute("""INSERT INTO workbench_kpi_former_staff VALUES
+                ('org-fiction','2026-10-01',%s,'虚构离职教师')""", (north,))
+        client = TestClient(create_app(self.conninfo, lambda: now, allow_test_client=True))
+        route = '/v1/workbench/kpi'
+        headers = {'Authorization': 'Bearer ' + reviewer}
+        template = client.get(route + '-template', headers=headers).content
+        teacher = '虚构离职教师'
+
+        def upload(month, campus):
+            workbook = self.kpi_sample_workbook(template,
+                [{'A':'1', 'B':campus, 'C':teacher, 'S':'66'}],
+                [{'V':'1', 'W':'B', 'X':'81', 'Y':campus, 'Z':teacher}])
+            return client.put(route + '-import', params={'month': month}, content=workbook,
+                              headers=dict(headers, **{'Content-Type': XLSX_TYPE}))
+
+        self.assertEqual(422, upload('2026-11', '虚构北校区').status_code)
+        self.assertEqual(422, upload('2026-10', '虚构南校区').status_code)
+        draft = upload('2026-10', '虚构北校区')
+        self.assertEqual(200, draft.status_code, draft.text)
+        item = draft.json()['items'][0]
+        self.assertEqual(north, item['campus_id'])
+        self.assertEqual('66.00', item['campus_average'])
+        self.assertEqual(teacher, item['name'])
+        self.assertTrue(item['former_staff'])
+        draft_id = draft.json()['draft_id']
+        image = b'\xff\xd8\xfffiction\xff\xd9'
+        image_headers = dict(headers, **{'Content-Type': 'image/jpeg'})
+        self.assertEqual(422, client.put(route + '-campus-image', params={'draft': draft_id, 'campus': south},
+                                        headers=image_headers, content=image).status_code)
+        self.assertEqual(200, client.put(route + '-campus-image', params={'draft': draft_id, 'campus': north},
+                                        headers=image_headers, content=image).status_code)
+        self.assertEqual(200, client.put(route + '-publish', params={'draft': draft_id},
+                                        headers=image_headers, content=image).status_code)
+        with psycopg.connect(self.conninfo) as db:
+            result = db.execute("SELECT payload->'items'->0 FROM workbench_kpi_reports").fetchone()[0]
+            self.assertIsNone(result['user_id'])
+            self.assertFalse(db.execute('SELECT 1 FROM users WHERE display_name=%s', (teacher,)).fetchone())
+        teacher_headers = {'Authorization': 'Bearer ' + USER_TOKEN}
+        self.assertIsNone(client.get(route, headers=teacher_headers).json()['personal'])
+
+    def test_kpi_excel_publication_keeps_personal_values_private_and_months_available(self):
+        from fastapi.testclient import TestClient
+        from management.runtime_api import XLSX_TYPE, create_app
+
+        north, south, campus, _, reviewer = self.permission_fixture()
+        now = int(datetime.fromisoformat('2026-11-26T12:00:00+08:00').timestamp())
+        outside_token = 'wxu_' + 'o' * 43
+        with psycopg.connect(self.conninfo) as db:
+            db.execute('UPDATE auth_sessions SET expires_at=%s', (now + 86400,))
+            db.execute("""INSERT INTO users VALUES
+                ('teacher-c','org-fiction','fiction-teacher-c','虚构教师丙',TRUE,1,FALSE);
+                INSERT INTO roles VALUES('org-fiction','teacher-c','teacher')""")
+            db.execute("INSERT INTO teacher_campuses VALUES('org-fiction','teacher-c',%s)",(north,))
+            db.execute("""INSERT INTO organizations VALUES('org-other','other',1);
+                INSERT INTO users VALUES('outside','org-other','outside-teacher','虚构外校教师',TRUE,1,FALSE);
+                INSERT INTO roles VALUES('org-other','outside','teacher')""")
+            db.execute("INSERT INTO auth_sessions VALUES('outside','org-other','outside',%s,1,%s,NULL)",
+                       (token_digest(outside_token), now + 86400))
+            db.execute("""INSERT INTO workbench_submissions
+                (id,org_id,kind,period_key,subject_key,submitted_by,status,payload,revision,updated_at)
+                VALUES('legacy-kpi','org-fiction','kpi','2026-09-01','organization','admin-a',
+                       'published','{"rows":[{"teacher":"虚构教师甲","score":"95"}]}',1,1)""")
+        client = TestClient(create_app(self.conninfo, lambda: now, allow_test_client=True))
+        headers = lambda token: {'Authorization': 'Bearer ' + token}
+        reviewing, teacher, other = headers(reviewer), headers(USER_TOKEN), headers(OTHER_USER_TOKEN)
+        path = '/v1/workbench/kpi'
+        workbook = self.kpi_workbook([('fiction-teacher-a','94.5','A','1','9','0.1947','1'),
+                                      ('fiction-teacher-b','82','B','3','4'),
+                                      ('fiction-teacher-c','85','B','2','6')])
+        image = b'\xff\xd8\xffschool\xff\xd9'
+        campus_images = {north: b'\xff\xd8\xffnorth\xff\xd9', south: b'\xff\xd8\xffsouth\xff\xd9'}
+
+        def upload(month, content=workbook, actor=reviewing):
+            return client.put(path + '-import', params={'month': month}, content=content,
+                              headers=dict(actor, **{'Content-Type': XLSX_TYPE}))
+
+        def publish(draft, actor=reviewing):
+            return client.put(path + '-publish', params={'draft': draft}, content=image,
+                              headers=dict(actor, **{'Content-Type': 'image/jpeg'}))
+
+        def stage(draft, destination, actor=reviewing):
+            return client.put(path + '-campus-image', params={'draft': draft, 'campus': destination},
+                              content=campus_images.get(destination,image),
+                              headers=dict(actor, **{'Content-Type': 'image/jpeg'}))
+
+        template_path = path + '-template'
+        self.assertTrue(client.get(template_path, headers=reviewing).content.startswith(b'PK'))
+        self.assertEqual(403, client.get(template_path, headers=teacher).status_code)
+        self.assertEqual(401, client.get(path).status_code)
+        self.assertEqual(403, upload('2026-10', actor=teacher).status_code)
+        self.assertEqual(403, upload('2026-10', actor=headers(campus)).status_code)
+        self.assertEqual(422, upload('2026-11', b'invalid Excel').status_code)
+        self.assertEqual(422, upload('2026-12').status_code)
+        self.assertEqual(422, upload('2026-11', self.kpi_workbook(
+            [('fiction-missing','94','A','1','9')])).status_code)
+        self.assertEqual(404, client.get('/v1/workbench/forms?date=2026-09-01&id=legacy-kpi',
+                                         headers=teacher).status_code)
+        draft = upload('2026-11')
+        self.assertEqual(200, draft.status_code, draft.text)
+        self.assertEqual(3, len(draft.json()['items']))
+        self.assertEqual(['89.75','82.00','89.75'], [item['campus_average'] for item in draft.json()['items']])
+        self.assertNotIn('校区KPI平均分', draft.json()['columns'])
+        draft_id = draft.json()['draft_id']
+        self.assertEqual([], client.get(path, headers=teacher).json()['months'])
+        self.assertEqual(403, publish(draft_id, teacher).status_code)
+        self.assertEqual(403, stage(draft_id, north, teacher).status_code)
+        self.assertEqual(422, stage(draft_id, 'not-in-draft').status_code)
+        self.assertEqual(409, publish(draft_id).status_code)
+        self.assertEqual(200, stage(draft_id, north).status_code)
+        self.assertEqual(409, publish(draft_id).status_code)
+        self.assertEqual(200, stage(draft_id, south).status_code)
+        self.assertEqual(200, publish(draft_id).status_code)
+        self.assertEqual(200, stage(draft_id, north).status_code)
+        self.assertEqual(1, publish(draft_id).json()['revision'])
+        history_id = upload('2026-10').json()['draft_id']
+        self.assertEqual(200, stage(history_id, north).status_code)
+        self.assertEqual(200, stage(history_id, south).status_code)
+        self.assertEqual(200, publish(history_id).status_code)
+        first = client.get(path, headers=teacher).json()
+        self.assertFalse(first['can_publish'])
+        self.assertEqual(['2026-11', '2026-10'], [entry['month'] for entry in first['months']])
+        self.assertEqual('2026-11', first['month'])
+        self.assertEqual('94.5', first['personal']['result']['values'][0])
+        self.assertEqual('19.47%', first['personal']['result']['values'][3])
+        self.assertNotIn('虚构教师乙', str(first))
+        self.assertEqual({'kind':'campus','name':'虚构北校区','available':True,'average_score':'89.75'},
+                         first['image_scope'])
+        past = client.get(path + '?month=2026-10', headers=other).json()
+        self.assertEqual('82', past['personal']['result']['values'][0])
+        self.assertEqual('82.00',past['image_scope']['average_score'])
+        self.assertNotIn('虚构教师甲', str(past))
+        outside = headers(outside_token)
+        self.assertEqual([], client.get(path, headers=outside).json()['months'])
+        image_path = path + '-image?month=2026-11&revision=1'
+        self.assertEqual(404, client.get(image_path, headers=outside).status_code)
+        self.assertEqual(401, client.get(image_path).status_code)
+        picture = client.get(image_path, headers=other)
+        self.assertEqual(campus_images[south], picture.content)
+        self.assertEqual(campus_images[north], client.get(image_path + '&campus=' + south, headers=teacher).content)
+        self.assertEqual(image, client.get(image_path, headers=reviewing).content)
+        self.assertEqual(campus_images[south], client.get(path + '-image?month=2026-10&revision=1', headers=other).content)
+        self.assertEqual('image/jpeg', picture.headers['content-type'])
+        replacement = upload('2026-11', self.kpi_workbook([('fiction-teacher-a','97','A','1','10')])).json()
+        self.assertEqual(1, replacement['revision'])
+        self.assertEqual(422, stage(replacement['draft_id'], south).status_code)
+        self.assertEqual(200, stage(replacement['draft_id'], north).status_code)
+        self.assertEqual(2, publish(replacement['draft_id']).json()['revision'])
+        self.assertEqual(404, client.get(image_path, headers=other).status_code)
+        self.assertEqual(404, client.get(path + '-image?month=2026-11&revision=2', headers=other).status_code)
+        self.assertIsNone(client.get(path, headers=other).json()['personal'])
+        self.assertEqual('82', client.get(path + '?month=2026-10', headers=other).json()['personal']['result']['values'][0])
+        with psycopg.connect(self.conninfo) as db:
+            # Older reports may have a school image but no campus image.
+            db.execute("DELETE FROM workbench_kpi_campus_images WHERE month='2026-10-01'")
+        self.assertEqual(404, client.get(path + '-image?month=2026-10&revision=1', headers=teacher).status_code)
+        self.assertFalse(client.get(path + '?month=2026-10', headers=teacher).json()['image_scope']['available'])
+        self.assertEqual(image, client.get(path + '-image?month=2026-10&revision=1', headers=reviewing).content)
+
+    def test_workbench_online_templates_campus_lead_and_targets(self):
+        from management.runtime_workbench_forms import CAMPUS_WEEK, TEACHER_MONTH
+        north, south, campus, other, reviewer = self.permission_fixture()
+        clock = int(datetime.fromisoformat('2026-11-24T09:00:00+08:00').timestamp())
+        with psycopg.connect(self.conninfo, row_factory=dict_row) as db:
+            db.execute('UPDATE auth_sessions SET expires_at=%s', (clock + 14 * 86400,))
+            campus_id = db.execute("SELECT id FROM users WHERE login='north-admin'").fetchone()['id']
+            other_id = db.execute("SELECT id FROM users WHERE login='south-admin'").fetchone()['id']
+        at = [clock]
+        self.store.clock = lambda: at[0]
+        self.store.workbench_config(ORGANIZATION_ADMIN_TOKEN, '2026-11', dict(
+            leads={north: campus_id}, teacher_options=['satisfaction'], last_workday='2026-11-28',
+            enrollment_bonus_cents=None))
+        self.assertNotIn('campus_week', {t['kind'] for t in self.store.workbench_overview(campus, '2026-11-24')['tasks']})
+        self.assertTrue(self.store.workbench_overview(reviewer, '2026-11-24')['weekly_plan_lead_settings'])
+        self.assert_problem(403, 'workbench_weekly_plan_leads', self.store.workbench_weekly_plan_leads, campus)
+        self.assert_problem(403, 'workbench_weekly_plan_leads', lambda: self.store.workbench_weekly_plan_leads(
+                            ADMIN_TOKEN, campus=north, data={'user_id':campus_id}))
+        self.assert_problem(422, 'workbench_weekly_plan_lead_invalid', lambda: self.store.workbench_weekly_plan_leads(
+                            reviewer, campus=north, data={'user_id':other_id}))
+        self.store.workbench_weekly_plan_leads(reviewer,campus=north,data={'user_id':campus_id})
+        self.store.workbench_weekly_plan_leads(reviewer,campus=south,data={'user_id':other_id})
+        leads = self.store.workbench_weekly_plan_leads(reviewer)['campuses']
+        self.assertEqual({north:campus_id,south:other_id}, {item['id']:item['lead_id'] for item in leads})
+        overview = self.store.workbench_overview(campus, '2026-11-24')
+        self.assertEqual({'campus_week','campus_month','campus_plan','activities'}, {t['kind'] for t in overview['tasks']})
+        self.assertEqual(['campus_week'], [t['kind'] for t in self.store.workbench_overview(other, '2026-11-24')['tasks']])
+        self.assertTrue(all(row['campus_name'] == '虚构北校区' for row in overview['progress']))
+        def report(kind, fields):
+            return dict(kind=kind, period='2026-11-24', revision=0, action='submitted', picture_ids=[], upload_ids=[],
+                        rows=[{f['key']: '无' if f['type'] == 'text' else '8' for f in fields
+                               if not f['optional'] or f['key'] == 'satisfaction'}])
+        week_data = report('campus_week', CAMPUS_WEEK)
+        self.assertTrue(self.store.workbench_form(campus, 'campus_week', '2026-11-24')['monthly_revenue']['missing'])
+        self.assert_problem(409, 'workbench_monthly_revenue_missing', self.store.save_workbench_form, campus, week_data)
+        self.assert_problem(403, 'workbench_submit_scope', self.store.save_workbench_form, USER_TOKEN, week_data)
+        self.assert_problem(422, 'workbench_picture_scope', self.store.save_workbench_form, campus,
+                            dict(week_data,upload_ids=['b'*32]))
+        draft = self.store.save_workbench_form(other, dict(week_data, action='draft', rows=[{'new_students':'3'}]))
+        self.assertEqual([{'new_students':'3'}], self.store.workbench_form(other, 'campus_week', '2026-11-24')['rows'])
+        self.assert_problem(404, 'workbench_missing', self.store.workbench_form, campus, '', '2026-11-24', draft['id'])
+        self.assert_problem(404, 'workbench_missing', self.store.workbench_form, reviewer, '', '2026-11-24', draft['id'])
+        self.assert_problem(409, 'workbench_monthly_revenue_missing', self.store.save_workbench_form, other,
+                            dict(week_data, revision=draft['revision'], rows=[{'new_students':'3'}]))
+        at[0] = int(datetime.fromisoformat('2026-11-02T09:00:00+08:00').timestamp())
+        self.store.save_workbench_form(campus, dict(week_data, period='2026-11-02'))
+        at[0] = clock
+        tampered = dict(week_data, rows=[dict(week_data['rows'][0], total_revenue='123')])
+        week = self.store.save_workbench_form(campus, tampered)
+        self.assert_problem(404, 'workbench_missing', self.store.workbench_form, other, '', '2026-11-24', week['id'])
+        owner = self.store.workbench_form(ADMIN_TOKEN, '', '2026-11-24', week['id'])
+        self.assertFalse(owner['editable'])
+        self.assertEqual('8', owner['rows'][0]['total_revenue'])
+        self.assertEqual('review', self.store.workbench_form(reviewer, '', '2026-12-07', week['id'])['action'])
+        self.assertIn(week['id'], [record['id'] for record in self.store.workbench_overview(reviewer, '2026-12-07')['records']])
+        at[0] = int(datetime.fromisoformat('2026-12-07T09:00:00+08:00').timestamp())
+        december = self.store.workbench_form(campus, 'campus_week', '2026-12-07')
+        self.assertEqual(dict(month='2026-12', first_week='2026-11-30', locked=True, missing=True, catchup=False),
+                         december['monthly_revenue'])
+        first_december = self.store.workbench_form(campus, 'campus_week', '2026-12-01')
+        self.assertTrue(first_december['monthly_revenue']['catchup'])
+        self.assertEqual([{}], first_december['rows'])
+        self.assert_problem(422, 'workbench_field', self.store.save_workbench_form, campus,
+                            dict(week_data, period='2026-12-01', rows=[{'profit':'9'}]))
+        targets = {'total_revenue':'12','total_cost':'3','profit':'9'}
+        first = self.store.save_workbench_form(campus, dict(week_data, period='2026-12-01', rows=[targets]))
+        self.assertEqual([targets], self.store.workbench_form(campus, 'campus_week', '2026-12-07')['rows'])
+        returned = self.store.decide_workbench_form(reviewer, first['id'],
+                            {'revision':first['revision'], 'action':'returned', 'note':'请核对目标'})
+        self.store.save_workbench_form(campus, dict(week_data, period='2026-12-01', action='draft',
+                            revision=returned['revision'], rows=[dict(targets, profit='8')]))
+        self.assertEqual([targets], self.store.workbench_form(campus, 'campus_week', '2026-12-07')['rows'])
+        self.assertTrue(self.store.workbench_form(other, 'campus_week', '2026-12-07')['monthly_revenue']['missing'])
+        self.store.workbench_weekly_plan_leads(reviewer,campus=south,data={'user_id':None})
+        self.assertEqual([], self.store.workbench_overview(other, '2026-12-07')['tasks'])
+        self.assert_problem(403, 'workbench_submit_scope', self.store.save_workbench_form, other,
+                            dict(week_data, period='2026-12-07', action='draft'))
+        plan = report('teacher_plan', TEACHER_MONTH)
+        at[0] = int(datetime.fromisoformat('2026-11-02T09:00:00+08:00').timestamp())
+        incomplete = dict(plan, rows=[dict(plan['rows'][0], satisfaction='')])
+        self.assert_problem(422, 'workbench_field', self.store.save_workbench_form, USER_TOKEN,
+                            dict(incomplete, action='draft'))
+        self.store.save_workbench_form(USER_TOKEN, plan)
+        at[0] = int(datetime.fromisoformat('2026-11-29T09:00:00+08:00').timestamp())
+        monthly = self.store.workbench_form(USER_TOKEN, 'teacher_month', '2026-11-24')
+        self.assertTrue(monthly['editable'])
+        self.assertEqual('8', monthly['targets']['attendance'])
+        self.assertEqual('2026-12-03T00:00:00+08:00',
+                         datetime.fromtimestamp(monthly['deadline'], datetime.fromisoformat('2000-01-01T00:00:00+08:00').tzinfo).isoformat())
+
+    def test_workbench_month_windows_match_plan_and_report_by_reporting_month(self):
+        from management.runtime_workbench_forms import CAMPUS_MONTH, CAMPUS_PLAN, TEACHER_MONTH
+
+        north, _, campus, _, reviewer = self.permission_fixture()
+        tz = datetime.fromisoformat('2026-12-01T00:00:00+08:00').tzinfo
+        clock = [0]
+        self.store.clock = lambda: clock[0]
+
+        def move(stamp):
+            clock[0] = int(datetime.fromisoformat(stamp+'+08:00').timestamp())
+
+        def payload(kind, period, fields, figure):
+            values = {field['key']: '无' if field['type'] == 'text' else figure
+                      for field in fields if not field['optional']}
+            return dict(kind=kind, period=period, revision=0, action='submitted',
+                        picture_ids=[], upload_ids=[], rows=[values])
+
+        move('2026-12-01T10:00:00')
+        with psycopg.connect(self.conninfo, row_factory=dict_row) as db:
+            db.execute('UPDATE auth_sessions SET expires_at=%s', (clock[0] + 80 * 86400,))
+            campus_lead = db.execute("SELECT id FROM users WHERE login='north-admin'").fetchone()['id']
+        self.store.workbench_config(ORGANIZATION_ADMIN_TOKEN, '2026-12', dict(
+            leads={north:campus_lead}, teacher_options=[], last_workday='2026-12-24',
+            enrollment_bonus_cents=None))
+        self.store.save_workbench_form(USER_TOKEN, payload('teacher_plan','2026-12-01',TEACHER_MONTH,'31'))
+        self.store.save_workbench_form(campus, payload('campus_plan','2026-12-01',CAMPUS_PLAN,'31'))
+        january_plan = payload('teacher_plan','2027-01-01',TEACHER_MONTH,'48')
+        december_report = payload('teacher_month','2026-12-01',TEACHER_MONTH,'24')
+        move('2026-12-29T23:59:59')
+        self.assert_problem(409,'workbench_closed',self.store.save_workbench_form,USER_TOKEN,january_plan)
+        self.assert_problem(409,'workbench_closed',self.store.save_workbench_form,USER_TOKEN,december_report)
+
+        move('2026-12-30T00:00:00')
+        for token,prefix in ((USER_TOKEN,'teacher'),(campus,'campus')):
+            tasks = {t['kind']:t for t in self.store.workbench_overview(token,'2026-12-30')['tasks']}
+            self.assertEqual('2027-01-01',tasks[prefix+'_plan']['period'])
+            self.assertEqual('2026-12-01',tasks[prefix+'_month']['period'])
+            self.assertTrue(tasks[prefix+'_plan']['editable'])
+            self.assertTrue(tasks[prefix+'_month']['editable'])
+        self.store.save_workbench_form(USER_TOKEN,january_plan)
+        self.store.save_workbench_form(campus,payload('campus_plan','2027-01-01',CAMPUS_PLAN,'48'))
+        move('2027-01-02T23:59:59')
+        tasks = {t['kind']:t for t in self.store.workbench_overview(USER_TOKEN,'2027-01-02')['tasks']}
+        report = tasks['teacher_month']
+        self.assertEqual('2026-12-01',report['period'])
+        self.assertTrue(report['editable'])
+        self.assertEqual('2027-01-03T00:00:00+08:00',datetime.fromtimestamp(report['deadline'],tz).isoformat())
+        form = self.store.workbench_form(USER_TOKEN,'teacher_month',report['period'])
+        self.assertEqual('31',form['targets']['attendance'])
+        receipt = self.store.save_workbench_form(USER_TOKEN,december_report)
+        campus_receipt = self.store.save_workbench_form(campus,payload('campus_month','2026-12-01',CAMPUS_MONTH,'24'))
+        visible = self.store.workbench_overview(reviewer,'2027-01-02')['records']
+        self.assertNotIn(receipt['id'],{r['id'] for r in visible})
+        self.assertIn(campus_receipt['id'],{r['id'] for r in visible if r['reviewable']})
+        campus_report = self.store.workbench_form(campus,'campus_month','2026-12-01')
+        self.assertEqual('31',campus_report['targets']['attendance'])
+
+        move('2027-01-03T00:00:00')
+        self.assert_problem(409,'workbench_closed',self.store.save_workbench_form,OTHER_USER_TOKEN,january_plan)
+        self.assert_problem(409,'workbench_closed',self.store.save_workbench_form,OTHER_USER_TOKEN,december_report)
+
+    def test_teacher_month_extensions_keep_previous_report_available_only_for_that_cycle(self):
+        from management.runtime_workbench_forms import TEACHER_MONTH
+
+        _, _, campus, _, reviewer = self.permission_fixture()
+        clock = [int(datetime.fromisoformat('2026-12-03T12:00:00+08:00').timestamp())]
+        self.store.clock = lambda: clock[0]
+        with psycopg.connect(self.conninfo) as db:
+            db.execute('UPDATE auth_sessions SET expires_at=%s', (clock[0] + 60 * 86400,))
+            db.execute("""INSERT INTO workbench_teacher_filing_extensions VALUES
+                ('org-fiction','teacher_plan','2026-12-01','2026-12-04'),
+                ('org-fiction','teacher_month','2026-11-01','2026-12-04')""")
+        tasks = {item['kind']:item for item in self.store.workbench_overview(USER_TOKEN,'2026-12-03')['tasks']}
+        self.assertEqual('2026-11-01',tasks['teacher_month']['period'])
+        self.assertEqual('2026-12-01',tasks['teacher_plan']['period'])
+        for item in (tasks['teacher_month'],tasks['teacher_plan']):
+            self.assertTrue(item['editable'])
+            values={field['key']:'1' for field in TEACHER_MONTH if not field['optional']}
+            submission=self.store.save_workbench_form(USER_TOKEN,dict(kind=item['kind'],period=item['period'],
+                revision=0,action='submitted',rows=[values],picture_ids=[],upload_ids=[]))
+            records=self.store.workbench_overview(campus,'2026-12-03')['records']
+            self.assertIn(submission['id'],{row['id'] for row in records})
+            records=self.store.workbench_overview(reviewer,'2026-12-03')['records']
+            self.assertNotIn(submission['id'],{row['id'] for row in records})
+
+        clock[0] = int(datetime.fromisoformat('2026-12-04T00:00:00+08:00').timestamp())
+        report = self.store.workbench_form(OTHER_USER_TOKEN,'teacher_month','2026-11-01')
+        self.assertFalse(report['editable'])
+        tasks={item['kind']:item for item in self.store.workbench_overview(OTHER_USER_TOKEN,'2026-12-04')['tasks']}
+        self.assertEqual('2026-12-01',tasks['teacher_month']['period'])
+        clock[0] = int(datetime.fromisoformat('2027-01-03T00:00:00+08:00').timestamp())
+        self.assertFalse(self.store.workbench_form(OTHER_USER_TOKEN,'teacher_month','2026-12-01')['editable'])
+        self.assertFalse(self.store.workbench_form(OTHER_USER_TOKEN,'teacher_plan','2027-01-01')['editable'])
+
+    def test_teacher_plan_account_extension_only_opens_the_selected_teacher_and_month(self):
+        from management.runtime_workbench_forms import TEACHER_MONTH
+
+        _, _, campus, _, reviewer = self.permission_fixture()
+        clock = int(datetime.fromisoformat('2026-12-10T10:00:00+08:00').timestamp())
+        self.store.clock = lambda: clock
+        with psycopg.connect(self.conninfo) as db:
+            db.execute('UPDATE auth_sessions SET expires_at=%s', (clock + 7 * 86400,))
+            db.execute("""INSERT INTO workbench_teacher_plan_account_extensions VALUES
+                ('org-fiction','teacher-a','2026-12-01','2026-12-12')""")
+        tasks = {row['kind']:row for row in self.store.workbench_overview(USER_TOKEN,'2026-12-10')['tasks']}
+        self.assertTrue(tasks['teacher_plan']['editable'])
+        self.assertFalse(tasks['teacher_month']['editable'])
+        self.assertEqual('2026-12-01', tasks['teacher_plan']['period'])
+        self.assertTrue(self.store.workbench_form(USER_TOKEN,'teacher_plan','2026-12-01')['editable'])
+        self.assertFalse(self.store.workbench_form(USER_TOKEN,'teacher_plan','2026-11-01')['editable'])
+        self.assertFalse(self.store.workbench_form(OTHER_USER_TOKEN,'teacher_plan','2026-12-01')['editable'])
+        values = {field['key']:'1' for field in TEACHER_MONTH if not field['optional']}
+        data = dict(kind='teacher_plan',period='2026-12-01',revision=0,action='submitted',
+                    rows=[values],picture_ids=[],upload_ids=[])
+        self.assert_problem(409,'workbench_closed',self.store.save_workbench_form,OTHER_USER_TOKEN,data)
+        draft = self.store.save_workbench_form(USER_TOKEN,dict(data,action='draft'))
+        self.store.clock = lambda: int(datetime.fromisoformat('2026-12-12T00:00:00+08:00').timestamp())
+        self.assert_problem(409,'workbench_closed',self.store.save_workbench_form,USER_TOKEN,
+                            dict(data,revision=draft['revision']))
+        self.store.clock = lambda: clock
+        receipt = self.store.save_workbench_form(USER_TOKEN,dict(data,revision=draft['revision']))
+        self.assertTrue(any(row['id']==receipt['id'] and row['reviewable']
+                            for row in self.store.workbench_overview(campus,'2026-12-10')['records']))
+        self.assertNotIn(receipt['id'], {row['id'] for row in self.store.workbench_overview(reviewer,'2026-12-10')['records']})
+
+    def test_workbench_monthly_review_routes_teacher_and_campus_materials(self):
+        from management.runtime_workbench_forms import CAMPUS_MONTH, CAMPUS_PLAN, TEACHER_MONTH
+
+        north, _, campus, other, reviewer = self.permission_fixture()
+        clock = [int(datetime.fromisoformat('2026-12-01T10:00:00+08:00').timestamp())]
+        self.store.clock = lambda: clock[0]
+        with psycopg.connect(self.conninfo, row_factory=dict_row) as db:
+            db.execute('UPDATE auth_sessions SET expires_at=%s', (clock[0] + 60 * 86400,))
+            lead = db.execute("SELECT id FROM users WHERE login='north-admin'").fetchone()['id']
+        self.store.workbench_config(ORGANIZATION_ADMIN_TOKEN, '2026-12', dict(
+            leads={north:lead}, teacher_options=[], last_workday='2026-12-31', enrollment_bonus_cents=None))
+
+        def submit(token, kind, period, fields, *, revision=0, action='submitted'):
+            values = {f['key']: '无' if f['type'] == 'text' else '8' for f in fields if not f['optional']}
+            return self.store.save_workbench_form(token, dict(kind=kind, period=period, revision=revision,
+                action=action, rows=[values], picture_ids=[], upload_ids=[]))
+
+        def detail(token, receipt):
+            return self.store.workbench_form(token, '', '2026-12-01', receipt['id'])
+
+        def overview(token, date='2026-12-01'):
+            return {r['id']: r for r in self.store.workbench_overview(token, date)['records']}
+
+        def decide(token, receipt, action='approved', note=''):
+            return self.store.decide_workbench_form(token, receipt['id'],
+                dict(revision=receipt['revision'], action=action, note=note))
+
+        draft = submit(USER_TOKEN, 'teacher_plan', '2026-12-01', TEACHER_MONTH, action='draft')
+        self.assertNotIn(draft['id'], overview(campus))
+        self.assert_problem(404, 'workbench_missing', detail, campus, draft)
+        plan = submit(USER_TOKEN, 'teacher_plan', '2026-12-01', TEACHER_MONTH, revision=draft['revision'])
+        report = submit(USER_TOKEN, 'teacher_month', '2026-11-01', TEACHER_MONTH)
+        for item in (plan, report):
+            self.assertTrue(overview(campus)[item['id']]['reviewable'])
+            self.assertNotIn(item['id'], overview(other))
+            self.assertNotIn(item['id'], overview(reviewer))
+            self.assertEqual('review', detail(campus, item)['action'])
+            self.assert_problem(404, 'workbench_missing', detail, reviewer, item)
+            self.assert_problem(404, 'workbench_missing', decide, other, item)
+            self.assert_problem(404, 'workbench_missing', decide, reviewer, item)
+            self.assert_problem(403, 'workbench_review_scope', decide, USER_TOKEN, item)
+
+        for kind, period, fields in (('campus_plan', '2026-12-01', CAMPUS_PLAN),
+                                     ('campus_month', '2026-11-01', CAMPUS_MONTH)):
+            record = submit(campus, kind, period, fields)
+            self.assertTrue(overview(reviewer)[record['id']]['reviewable'])
+            self.assertIsNone(detail(campus, record)['action'])
+            self.assertEqual('approved', decide(reviewer, record)['status'])
+
+        self.assert_problem(422, 'workbench_decision', decide, campus, report, 'returned')
+        returned = decide(campus, report, 'returned', '补充本月情况')
+        self.assertNotIn(report['id'], overview(reviewer))
+        clock[0] = int(datetime.fromisoformat('2026-12-10T09:00:00+08:00').timestamp())
+        self.assertTrue(detail(USER_TOKEN, report)['editable'])
+        report = submit(USER_TOKEN, 'teacher_month', '2026-11-01', TEACHER_MONTH, revision=returned['revision'])
+        self.assertTrue(overview(campus, '2026-12-10')[report['id']]['reviewable'])
+        with psycopg.connect(self.conninfo) as db:
+            db.execute('UPDATE workbench_submissions SET campus_id=NULL WHERE id=%s', (report['id'],))
+        self.assertEqual(north, overview(campus, '2026-12-10')[report['id']]['campus_id'])
+        for item in (plan, report):
+            self.assertEqual('approved', decide(campus, item)['status'])
+            self.assertFalse(overview(reviewer)[item['id']]['reviewable'])
+            self.assertIn(item['id'], overview(reviewer, '2026-12-10'))
+            self.assertIsNone(detail(reviewer, item)['action'])
+            self.assert_problem(409, 'workbench_changed', decide, campus, item)
+
+    def test_workbench_feedback_statistics_selects_teacher_and_preserves_historical_names(self):
+        north, _, campus, _, reviewer = self.permission_fixture()
+        now = int(datetime.fromisoformat('2026-12-02T12:00:00+08:00').timestamp())
+        self.store.clock = lambda: now
+        with psycopg.connect(self.conninfo) as db:
+            db.execute('UPDATE auth_sessions SET expires_at=%s', (now + 86400,))
+            db.execute("UPDATE teacher_campuses SET campus_id=%s WHERE user_id='teacher-b'", (north,))
+            db.execute("UPDATE users SET display_name='虚构教师甲' WHERE id='teacher-b'")
+        period = '2026-11-23'
+        kind = 'feedback_statistics'
+        for unauthorized in (USER_TOKEN, campus):
+            self.assert_problem(404, 'workbench_missing', self.store.workbench_form, unauthorized, kind, period)
+        form = self.store.workbench_form(reviewer, kind, period)
+        options = {row['id']: row for row in form['feedback_teachers']}
+        self.assertEqual(north, options['teacher-a']['campus_id'])
+        self.assertNotEqual(options['teacher-a']['label'], options['teacher-b']['label'])
+        selected = dict(teacher='显示文本不可改变所选老师', teacher_id='teacher-b', group_feedback='4',
+                        absence_contact='是', private_feedback='2')
+        legacy = dict(teacher='旧记录原姓名', group_feedback='0', absence_contact='否', private_feedback='1')
+        data = dict(kind=kind, period=period, revision=0, action='draft', rows=[selected, legacy], picture_ids=[])
+        self.assert_problem(422, 'workbench_feedback_teacher', self.store.save_workbench_form, reviewer,
+                            dict(data, rows=[dict(selected, teacher_id='no-such-user')]))
+        draft = self.store.save_workbench_form(reviewer, data)
+        with psycopg.connect(self.conninfo) as db:
+            db.execute("UPDATE users SET active=FALSE WHERE id='teacher-b'")
+        restored = self.store.workbench_form(reviewer, kind, period, draft['id'])
+        self.assertNotIn('teacher-b', {item['id'] for item in restored['feedback_teachers']})
+        self.assertEqual('虚构教师甲', restored['rows'][0]['teacher'])
+        self.assertEqual('teacher-b', restored['rows'][0]['teacher_id'])
+        self.assertEqual(legacy, restored['rows'][1])
+        receipt = self.store.save_workbench_form(reviewer, dict(data, revision=draft['revision'],
+            action='submitted', rows=restored['rows']))
+        submitted = self.store.workbench_form(reviewer, kind, period, receipt['id'])
+        self.assertIsNone(submitted['feedback_teachers'])
+        self.assertEqual(restored['rows'], submitted['rows'])
+
+    def test_workbench_registration_rewards_go_to_the_recorded_teachers_once_per_payment(self):
+        north, _, campus, other, reviewer = self.permission_fixture()
+        start = int(datetime.fromisoformat('2026-11-24T09:00:00+08:00').timestamp())
+        with psycopg.connect(self.conninfo, row_factory=dict_row) as db:
+            db.execute('UPDATE auth_sessions SET expires_at=%s', (start + 60 * 86400,))
+            campus_id = db.execute("SELECT id FROM users WHERE login='north-admin'").fetchone()['id']
+            db.execute("UPDATE teacher_campuses SET campus_id=%s WHERE user_id='teacher-b'", (north,))
+        self.store.clock = lambda: start
+        data = self.enrollment_data(occurred_at=start, recommended_teacher_id='teacher-a',trial_teacher_id='teacher-a')
+        self.assert_problem(403, 'campus_admin_required', self.store.admin_create_student, ORGANIZATION_ADMIN_TOKEN, data)
+        self.assert_problem(404, 'class_missing', self.store.admin_create_student, other, data)
+        enrollment = self.store.admin_create_student(campus, data)['enrollment_id']
+        self.assertTrue(self.store.admin_create_student(campus, data)['duplicate'])
+        second_enrollment = self.store.admin_create_student(campus, dict(data, external_ref='fiction-split',
+            source_ref='fiction-split-source', command_ref='fiction-split-command', trial_teacher_id='teacher-b'))['enrollment_id']
+        self.assertEqual([], self.store.workbench_enrollment(other, '2026-11-24')['enrollments'])
+        detail = self.store.workbench_enrollment(reviewer, '2026-11-24')['enrollments'][0]
+        self.assertEqual(('pending','五年级','010-00000000'), (detail['status'],detail['grade'],detail['contact']))
+        self.assertEqual([], self.store.workbench_enrollment(ADMIN_TOKEN, '2026-11-24')['enrollments'])
+        paid = self.renewal_data(occurred_at=start, campus_id=north)
+        self.assert_problem(422, 'renewal_followup_required', self.store.admin_renewal, campus,
+                            dict(paid, followup_teacher_id=None))
+        renewed = self.store.admin_renewal(campus, paid)['renewal_id']
+        self.assertTrue(self.store.admin_renewal(campus, paid)['duplicate'])
+        another = self.renewal_data('second-paid', 'second-receipt', occurred_at=start, campus_id=north)
+        self.assertEqual(5000, self.store.admin_renewal(campus, another)['renewal_bonus_cents'])
+        free = self.renewal_data('free-renewal', 'free-receipt', occurred_at=start, campus_id=north,
+                                amount_cents=0, followup_teacher_id=None)
+        self.assertEqual(0, self.store.admin_renewal(campus, free)['renewal_bonus_cents'])
+        monthly = self.store.workbench_enrollment(reviewer, '2026-11-30', monthly=True, summary_only=True)
+        self.assertEqual({'month':'2026-11','summary':dict(new_students=2,pending_enrollment_bonuses=2,
+            renewal_students=1,renewal_events=3,renewal_amount_cents=512000,
+            enrollment_amount_cents=0,unrecorded_enrollment_amounts=2)}, monthly)
+        december = self.store.workbench_enrollment(reviewer, '2026-12-01', monthly=True, summary_only=True)
+        self.assertTrue(all(value==0 for value in december['summary'].values()))
+        self.assert_problem(403, 'payroll_reviewer_required', self.store.workbench_enrollment,
+                            campus, '2026-11-30', True, True)
+        self.assert_problem(403, 'workbench_enrollment_scope', self.store.workbench_enrollment,
+                            USER_TOKEN, '2026-11-30', True, True)
+        monthly_rows = self.store.workbench_enrollment(reviewer, '2026-11-30', monthly=True)
+        self.assertIn(north, {item['id'] for item in monthly_rows['campuses']})
+        self.assertTrue(all(row['campus_id']==north for row in monthly_rows['enrollments']+monthly_rows['renewals']))
+        self.assertTrue(all(row['amount_cents'] is None for row in monthly_rows['enrollments']))
+        self.assertEqual(512000, sum(row['amount_cents'] for row in monthly_rows['renewals']))
+        details = dict(grade='五年级', contact='010-00000000', previous_course='原课程')
+        self.assert_problem(404, 'renewal_missing', self.store.supplement_workbench_renewal, other, renewed, details)
+        self.store.supplement_workbench_renewal(campus, renewed, details)
+        renewal = next(row for row in self.store.workbench_enrollment(reviewer, '2026-11-24')['renewals'] if row['id']==renewed)
+        self.assertEqual(details, {key: renewal[key] for key in details})
+        self.assertEqual(('虚构教师甲',5000), (renewal['followup_teacher'],renewal['renewal_bonus_cents']))
+        self.assertEqual(256000, self.read('SELECT amount_cents FROM renewal_records WHERE id=%s', (renewed,))['amount_cents'])
+        decision = dict(action='confirmed', note='', expected_cents=10000)
+        self.assert_problem(403, 'payroll_reviewer_required', self.store.decide_enrollment_bonus,
+                            campus,enrollment,decision)
+        self.assert_problem(409, 'workbench_bonus_unset', self.store.decide_enrollment_bonus,
+                            reviewer, enrollment, decision)
+        self.store.workbench_config(ORGANIZATION_ADMIN_TOKEN, '2026-11', dict(
+            leads={north:campus_id}, teacher_options=[], last_workday=None, enrollment_bonus_cents=10000))
+        self.store.clock = lambda: start + 10 * 86400
+        self.assert_problem(409, 'workbench_bonus_changed', self.store.decide_enrollment_bonus,
+                            reviewer, enrollment, dict(decision, expected_cents=2400))
+        preview = self.store.payroll_preview(reviewer, '2026-11')
+        self.assertEqual(2, preview['pending_bonus_count'])
+        publish = dict(month='2026-11', source_digest=preview['source_digest'], adjustments=[], command_ref='bonus-payroll')
+        self.assert_problem(409, 'payroll_bonus_pending', self.store.publish_payroll, reviewer,publish)
+        self.store.decide_enrollment_bonus(reviewer,enrollment,decision)
+        self.store.decide_enrollment_bonus(reviewer,enrollment,decision)
+        self.store.decide_enrollment_bonus(reviewer,second_enrollment,decision)
+        verified = self.store.payroll_preview(reviewer, '2026-11')
+        publish['source_digest'] = verified['source_digest']
+        self.store.publish_payroll(reviewer,publish)
+        self.assertEqual([], self.store.payroll_statements(campus, '2026-11')['items'])
+        teacher_a = self.store.payroll_statements(USER_TOKEN, '2026-11')['items'][0]
+        teacher_b = self.store.payroll_statements(OTHER_USER_TOKEN, '2026-11')['items'][0]
+        self.assertEqual((15000,10000,25000), (teacher_a['enrollment_bonus_cents'],teacher_a['renewal_bonus_cents'],teacher_a['final_cents']))
+        self.assertEqual((5000,0,5000), (teacher_b['enrollment_bonus_cents'],teacher_b['renewal_bonus_cents'],teacher_b['final_cents']))
+        self.assertEqual([], self.store.payroll_statements(other, '2026-11')['items'])
 
     def test_student_multiple_classes_sync_and_leave_one_preserve_other_class_and_history(self):
         with psycopg.connect(self.conninfo) as connection:
@@ -2880,6 +4900,88 @@ class RuntimeBusinessTests(PermissionAlignmentChecks, unittest.TestCase):
         self.assertEqual(2, len({row['lesson_id'] for row in extra}))
         self.assertEqual(1, self.read("SELECT count(*) AS n FROM lessons WHERE state='cancelled'")['n'])
 
+    def test_historical_registrations_and_explicit_renewal_bonus_leave_student_ledger_unchanged(self):
+        north, south, campus, other, reviewer = self.permission_fixture()
+        clock = int(datetime.fromisoformat('2026-11-25T09:00:00+08:00').timestamp())
+        self.store.clock = lambda: clock
+        with psycopg.connect(self.conninfo) as db:
+            db.execute('UPDATE auth_sessions SET expires_at=%s', (clock+86400,))
+        paid = self.renewal_data(occurred_at=clock,campus_id=north)
+        self.store.admin_renewal(campus,paid)
+        balance_before = self.read("SELECT units,revision FROM student_balances WHERE student_id='student-a'")
+        with psycopg.connect(self.conninfo) as db:
+            for index, kind, student_id, name, amount in (
+                (1,'enrollment',None,'表格新生',200000), (2,'renewal','student-a','同一学员',50000),
+                (3,'renewal',None,'仅有表格姓名',60000), (4,'renewal',None,'另一位表格学员',70000),
+            ):
+                db.execute('''INSERT INTO workbench_historical_registrations
+                    (id,org_id,campus_id,student_id,student_name,course_name,kind,occurred_on,amount_cents,
+                     source_file,source_row,source_digest,created_at)
+                    VALUES(%s,'org-fiction',%s,%s,%s,'示例课程',%s,'2026-11-25',%s,'fixture.xlsx',%s,%s,%s)''',
+                    ('history-'+str(index),north,student_id,name,kind,amount,index,'0'*64,clock))
+            db.execute("""UPDATE workbench_historical_registrations SET occurred_on='2026-11-01',month_only=TRUE,
+                grade='一年级',previous_course='原课程' WHERE id='history-4'""")
+        self.assertEqual(balance_before,self.read("SELECT units,revision FROM student_balances WHERE student_id='student-a'"))
+        self.assertEqual(0,self.read('SELECT count(*) AS n FROM enrollment_bonus_claims')['n'])
+        board = self.store.workbench_enrollment(reviewer,'2026-11-25',True)
+        self.assertEqual(4,len(board['renewals']))
+        month_only = next(row for row in board['renewals'] if row['id']=='history-4')
+        self.assertEqual((True,'一年级','原课程'),(month_only['month_only'],month_only['grade'],month_only['previous_course']))
+        self.assertNotIn('history-4', {row['id'] for row in self.store.workbench_enrollment(reviewer,'2026-11-01')['renewals']})
+        self.assertTrue(board['enrollments'][0]['historical'])
+        self.assertEqual(200000,board['enrollments'][0]['amount_cents'])
+        self.assertEqual({'month':'2026-11','summary':dict(new_students=1,pending_enrollment_bonuses=0,
+            renewal_students=3,renewal_events=4,renewal_amount_cents=436000,
+            enrollment_amount_cents=200000,unrecorded_enrollment_amounts=0)},
+            self.store.workbench_enrollment(reviewer,'2026-11-25',True,True))
+        self.assertEqual([],self.store.workbench_enrollment(other,'2026-11-25')['renewals'])
+        self.assertEqual(1,len(self.store.workbench_enrollment(campus,'2026-11-25')['enrollments']))
+        monthly = self.store.admin_monthly_report(campus, '2026-11')
+        self.assertEqual((1,3,4,436000), tuple(monthly['overall'][key] for key in (
+            'new_students','renewal_students','renewal_events','renewal_amount_cents')))
+        self.assertEqual(paid['units_added'], monthly['overall']['renewal_units'])
+        self.assertEqual(dict(enrollment_amount_cents=200000,unrecorded_enrollment_amounts=0,
+                              unrecorded_renewal_units=3), monthly['receipts'])
+        imported = next(row for row in monthly['renewals'] if row['id']=='history-4')
+        self.assertEqual((True,True,'2026-11-01',None,None,70000), tuple(imported[key] for key in (
+            'historical','month_only','occurred_on','units_added','unit_price_cents','amount_cents')))
+        self.assertEqual(200000, monthly['enrollments'][0]['amount_cents'])
+        self.assertEqual([], self.store.admin_monthly_report(other,'2026-11')['renewals'])
+        self.assertEqual(0,self.store.admin_monthly_report(other,'2026-11')['overall']['new_students'])
+        counts = {row['campus_name']:row for row in self.store.workbench_enrollment(ADMIN_TOKEN,'2026-11-25')['counts']}
+        self.assertEqual((1,2),(counts['虚构北校区']['new_students'],counts['虚构北校区']['renewal_students']))
+        self.assertEqual(0,counts['虚构南校区']['renewal_students'])
+        before = {row['id']:row.get('renewal_bonus_cents',0) for row in self.store.payroll_preview(reviewer,'2026-11')['items']}
+        self.assertEqual((5000,0),(before['teacher-a'],before['teacher-b']))
+        with psycopg.connect(self.conninfo) as db:
+            db.execute("""UPDATE workbench_historical_registrations SET followup_teacher_id='teacher-b', renewal_bonus_cents=5000
+                WHERE id='history-2'""")
+        after = {row['id']:row.get('renewal_bonus_cents',0) for row in self.store.payroll_preview(reviewer,'2026-11')['items']}
+        self.assertEqual((5000,5000),(after['teacher-a'],after['teacher-b']))
+        december = {row['id']:row.get('renewal_bonus_cents',0) for row in self.store.payroll_preview(reviewer,'2026-12')['items']}
+        self.assertEqual(0,december['teacher-b'])
+        renewals = self.store.workbench_enrollment(reviewer,'2026-11-25',True)['renewals']
+        self.assertEqual(5000,next(row for row in renewals if row['id']=='history-2')['renewal_bonus_cents'])
+        with psycopg.connect(self.conninfo) as db:
+            db.execute('''INSERT INTO workbench_historical_enrollment_rewards
+                (enrollment_id,org_id,month,recommended_teacher_id,trial_teacher_id,award_cents)
+                VALUES('history-1','org-fiction','2026-11','teacher-a','teacher-b',10000)''')
+        history = self.store.workbench_enrollment(reviewer,'2026-11-25',True)['enrollments'][0]
+        self.assertEqual(('pending',10000,True),(history['status'],history['award_cents'],history['split_teachers']))
+        self.assertEqual(1,self.store.workbench_enrollment(reviewer,'2026-11-25',True,True)['summary']['pending_enrollment_bonuses'])
+        self.assertEqual(1,self.store.payroll_preview(reviewer,'2026-11')['pending_bonus_count'])
+        decision = dict(action='confirmed',note='',expected_cents=10000)
+        self.assert_problem(403,'payroll_reviewer_required',self.store.decide_enrollment_bonus,campus,'history-1',decision)
+        self.assert_problem(409,'workbench_bonus_changed',self.store.decide_enrollment_bonus,reviewer,'history-1',
+                            dict(decision,expected_cents=9000))
+        self.assertEqual('confirmed',self.store.decide_enrollment_bonus(reviewer,'history-1',decision)['status'])
+        verified=self.store.payroll_preview(reviewer,'2026-11')
+        self.assertEqual(0,verified['pending_bonus_count'])
+        paid={row['id']:(row.get('enrollment_bonus_cents',0),row.get('renewal_bonus_cents',0)) for row in verified['items']}
+        self.assertEqual((5000,5000),paid['teacher-a'])
+        self.assertEqual((5000,5000),paid['teacher-b'])
+        self.assertEqual(balance_before,self.read("SELECT units,revision FROM student_balances WHERE student_id='student-a'"))
+
     def test_renewal_price_snapshot_survives_course_price_change(self):
         renewed = self.store.admin_renewal(ADMIN_TOKEN, self.renewal_data(
             amount_cents=200000, unit_price_cents=10000))
@@ -2921,6 +5023,108 @@ class RuntimeBusinessTests(PermissionAlignmentChecks, unittest.TestCase):
         self.assert_problem(503, 'face_not_configured', self.store.admin_face_profile,
                             ADMIN_TOKEN, 'student-a', face_profile('face-no-key'))
         self.assertEqual(0, self.read('SELECT count(*) AS n FROM face_profiles')['n'])
+
+
+    def _upgrade_owner_duties_from_legacy(self):
+        with psycopg.connect(self.conninfo) as db:
+            db.execute('ALTER TABLE organizations DROP COLUMN owner_manages_operations')
+            db.execute('DELETE FROM schema_migrations WHERE version=%s', (runtime_schema.OWNER_DUTIES_VERSION,))
+            runtime_schema.upgrade_staff_schema(db)
+            runtime_schema.upgrade_staff_schema(db)
+            self.assertEqual('ready', runtime_schema.runtime_readiness(db)['status'])
+
+    def test_owner_duties_migration_requires_usable_owner_and_keeps_teacher_account(self):
+        from tests.runtime_permission_checks import PASSWORD
+
+        self.permission_fixture()
+        with psycopg.connect(self.conninfo) as db:
+            db.execute("INSERT INTO organization_staff_access VALUES('org-fiction','teacher-b','account_admin',NULL)")
+            db.execute("UPDATE users SET password_reset_required=TRUE WHERE id='admin-a'")
+        with self.assertRaisesRegex(psycopg.errors.RaiseException, 'active owner'):
+            self._upgrade_owner_duties_from_legacy()
+        self.assertIn('account_admin', self.store.me(ORGANIZATION_ADMIN_TOKEN)['roles'])
+        with psycopg.connect(self.conninfo) as db:
+            db.execute("UPDATE users SET password_reset_required=FALSE WHERE id='admin-a'")
+        self._upgrade_owner_duties_from_legacy()
+        self.assert_problem(401, 'unauthorized', self.store.me, ORGANIZATION_ADMIN_TOKEN)
+        self.assert_problem(401, 'invalid_login', self.store.login, '', 'organization-admin', PASSWORD, 'retired')
+        self.assert_problem(401, 'unauthorized', self.store.me, OTHER_USER_TOKEN)
+        token = self.store.login('', 'fiction-teacher-b', PASSWORD, 'teacher')['access_token']
+        self.assertEqual(['teacher'], self.store.me(token)['roles'])
+        self.assertEqual(['owner'], self.store.me(ADMIN_TOKEN)['roles'])
+        self.assertTrue(self.store.me(ADMIN_TOKEN)['owner_manages_operations'])
+        self.assertEqual(2, self.read("SELECT count(*) AS n FROM audit_log WHERE action='account_admin_retired'")['n'])
+
+    def test_owner_duties_scopes_school_rules_devices_and_campus_operations(self):
+        from management.runtime_reports import run_due_reports
+        from tests.runtime_permission_checks import PASSWORD
+
+        north, south, campus, other, reviewer = self.permission_fixture()
+        self._upgrade_owner_duties_from_legacy()
+        owner = self.store.login('', 'fiction-admin-a', PASSWORD, 'owner')['access_token']
+        campus_user = self.store.me(campus)['id']
+        other_user = self.store.me(other)['id']
+        self.store.admin_create_campus(owner, '虚构第三校区')
+        self.assert_problem(403, 'admin_required', self.store.admin_create_campus, campus, '无权新建')
+        role = dict(login='check.reviewer', display_name='虚构审核员',
+                    role='performance_reviewer', campus_id=None, reason='验证老板设置身份')
+        self.store.set_staff_access(owner, role)
+        self.assert_problem(403, 'staff_role_retired', self.store.set_staff_access, owner,
+                            dict(role, role='account_admin'))
+        self.assert_problem(403, 'account_admin_required', self.store.set_staff_access, campus, role)
+
+        device = self.store.admin_create_device(campus, dict(command_ref='campus-own-device'))
+        self.assertEqual((north, True), (device['campus_id'], device['campus_wide']))
+        device_id = device['device_id']
+        self.assertEqual([device_id], [item['id'] for item in self.store.admin_devices(campus)['items']
+                                         if item['campus_wide']])
+        self.assertEqual([], self.store.admin_devices(other)['items'])
+        self.assert_problem(404, 'campus_scope', self.store.admin_create_device, campus,
+                            dict(command_ref='foreign-device', campus_id=south))
+        self.assert_problem(422, 'invalid_device_scope', self.store.admin_create_device, campus,
+                            dict(command_ref='class-device', class_ids=['class-a']))
+        self.assert_problem(403, 'admin_required', self.store.admin_create_device, owner, dict(command_ref='owner-device'))
+        self.assert_problem(404, 'campus_scope', self.store.admin_reissue_device, other, device_id,
+                            dict(command_ref='foreign-reissue'))
+        self.assert_problem(404, 'campus_scope', self.store.admin_disable_device, other, device_id,
+                            dict(command_ref='foreign-disable'))
+
+        account = self.store.admin_create_account(campus, self.account_data(login='check.teacher', campus_id=north))
+        password = dict(password='fixture', expected_version=0, reason='验证本校密码重置', command_ref='reset-local')
+        self.store.admin_reset_account_password(campus, account['user_id'], password)
+        self.assert_problem(404, 'teacher_account_missing', self.store.admin_reset_account_password,
+                            other, account['user_id'], password)
+        self.assert_problem(404, 'teacher_account_missing', self.store.admin_reset_account_password,
+                            campus, campus_user, password)
+        self.assert_problem(404, 'campus_scope', self.store.admin_create_account, campus,
+                            self.account_data('other-account', login='wrong.campus', campus_id=south))
+        self.assert_problem(403, 'campus_admin_required', self.store.admin_create_account, owner,
+                            self.account_data(login='owner.teacher', campus_id=north))
+        self.store.admin_set_teacher_campus(owner, account['user_id'], south)
+        self.assertEqual(south, self.read('SELECT campus_id FROM teacher_campuses WHERE user_id=%s',
+                                         (account['user_id'],))['campus_id'])
+
+        self.store.workbench_campus_lead(campus, dict(user_id=campus_user))
+        self.assert_problem(422, 'workbench_config', self.store.workbench_campus_lead, campus, dict(user_id=other_user))
+        config = dict(leads={}, enrollment_bonus_cents=2500, teacher_options=[], last_workday=None)
+        self.store.workbench_config(owner, '2026-11', config)
+        self.assertEqual(campus_user, self.store.workbench_campus_lead(campus)['selected'])
+        self.assertEqual(2500, self.store.workbench_config(owner, '2026-11')['enrollment_bonus_cents'])
+        self.assert_problem(403, 'workbench_admin', self.store.workbench_config, reviewer, '2026-11', config)
+        fee = dict(rate_cents=500, expected_version=0, reason='验证费率', command_ref='new-org-fee')
+        self.store.admin_set_course_teaching_fee(owner, 'course-a', fee)
+        self.assert_problem(403, 'admin_required', self.store.admin_set_course_teaching_fee, reviewer, 'course-a', fee)
+        request = self.store.submit_balance_request(campus, 'student-a', dict(units=12, expected_revision=1,
+                                                    reason='验证校区课时申请', command_ref='campus-balance'))
+        decision = dict(action='approved', expected_version=1, reason='验证审核入账')
+        self.assert_problem(403, 'payroll_reviewer_required', self.store.decide_balance_request, owner,
+                            request['id'], decision)
+        self.assertEqual('approved', self.store.decide_balance_request(reviewer, request['id'], decision)['status'])
+        self.assertEqual(12, self.read("SELECT units FROM student_balances WHERE student_id='student-a'")['units'])
+        report_clock = int(datetime.fromisoformat('2026-11-25T09:00:00+08:00').timestamp())
+        self.store.clock = lambda: report_clock
+        self.assertEqual(2, run_due_reports(self.store, owner_managed_only=True)['generated'])
+        self.assertEqual(2, run_due_reports(self.store, owner_managed_only=True)['skipped'])
 
 
 if __name__ == '__main__':
