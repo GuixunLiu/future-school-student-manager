@@ -772,9 +772,13 @@ function openWeeklyRateCalendar(){
 function renderSettings(){
   const active=typeof canonicalModeActive==='function'&&canonicalModeActive();
   const refresh=active?'<div class="setting-row"><div><b>课堂名单</b><small>先上传本机待办，再核对最新课堂与余额</small></div><button type="button" class="primary-btn" data-tablet-refresh>刷新名单</button></div>':'';
+  const update=typeof AndroidBridge!=='undefined'&&typeof AndroidBridge.openApkUpdate==='function'
+    ? `<div class="setting-row"><div><b>应用更新</b><small id="apkUpdateSummary">${esc(AndroidBridge.getApkUpdateSummary())}</small></div><button type="button" class="secondary-btn" id="checkApkUpdate">检查更新</button></div>`
+    : '';
   return `<div class="settings-grid"><section class="panel"><div class="panel-head"><h2>签到平板</h2></div>
     <p>学生、班级、课时、排课和报表请在网页端管理。</p>
     ${refresh}
+    ${update}
     <div class="setting-row"><div><b>摄像头与签到窗口</b><small>${esc(cameraPositionSummary())}</small></div><button type="button" class="secondary-btn" id="configureCameraPosition">重新设置</button></div>
     <div class="setting-row"><div><b>设备解锁图案</b></div><button type="button" class="secondary-btn" id="configurePattern">修改图案</button></div>
     ${typeof AndroidBridge!=='undefined'&&typeof AndroidBridge.openAttendanceLock==='function'?'<div class="setting-row"><div><b>签到专用模式</b><small>受管理平板可锁定应用，退出须验证密码</small></div><button type="button" class="secondary-btn" id="configureAttendanceLock">设置</button></div>':''}
@@ -795,6 +799,9 @@ function bindViewEvents(){
   $('#configurePattern').onclick=openPatternChange;
   const attendanceLock=$('#configureAttendanceLock');
   if(attendanceLock)attendanceLock.onclick=()=>window.AndroidBridge.openAttendanceLock();
+  const update=$('#checkApkUpdate'),summary=$('#apkUpdateSummary');
+  if(summary)summary.textContent=window.AndroidBridge.getApkUpdateSummary();
+  if(update)update.onclick=()=>window.AndroidBridge.openApkUpdate();
 }
 
 function deviceOrientation(){

@@ -58,6 +58,7 @@ public class MainActivity extends Activity {
     private static final int NOTIFICATION_REQUEST = 1203;
     private WebView webView;
     private AttendanceLock attendanceLock;
+    private ApkUpdater apkUpdater;
     private DeviceSyncTransport deviceSyncTransport;
     private WebMirrorTransport webMirrorTransport;
     private CanonicalSyncTransport canonicalSyncTransport;
@@ -90,6 +91,8 @@ public class MainActivity extends Activity {
         FrameLayout root = new FrameLayout(this);
         webView = new WebView(this);
         attendanceLock = new AttendanceLock(this, this::updateAttendanceLockUi);
+        apkUpdater = new ApkUpdater(this, () -> attendanceLock != null && attendanceLock.isLocked());
+        apkUpdater.checkAtStartup();
         progressBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
         progressBar.setMax(100);
         progressBar.setProgressTintList(android.content.res.ColorStateList.valueOf(Color.rgb(245, 168, 55)));
@@ -225,6 +228,16 @@ public class MainActivity extends Activity {
     }
 
     private class AppBridge {
+        @JavascriptInterface public String getApkUpdateSummary() {
+            return apkUpdater == null ? "" : apkUpdater.summary();
+        }
+
+        @JavascriptInterface public void openApkUpdate() {
+            runOnUiThread(() -> {
+                if (!isFinishing() && apkUpdater != null) apkUpdater.openSettings();
+            });
+        }
+
         @JavascriptInterface
         public void openAttendanceLock() {
             runOnUiThread(() -> {
@@ -599,6 +612,7 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        if (apkUpdater != null) apkUpdater.close();
         if (attendanceLock != null) {
             attendanceLock.close();
             attendanceLock = null;

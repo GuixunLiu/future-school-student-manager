@@ -2,10 +2,19 @@ plugins {
     id 'com.android.application'
 }
 
+def android7Compat = providers.gradleProperty('android7Compat').isPresent()
 def classboardCompat = providers.gradleProperty('classboardCompat').isPresent()
+if (android7Compat && classboardCompat) {
+    throw new GradleException('Choose one compatibility profile. Android 7 uses the standard update channel.')
+}
+def apkUpdateChannel = classboardCompat ? 'classboard' : 'standard'
+def apkUpdateBaseUrl = "https://futuredu.work/apk/${apkUpdateChannel}/"
 def runtimeEndpoint = providers.gradleProperty('canonicalRuntimeEndpoint').orElse('https://47.97.226.219:18083').get()
 def runtimePin = providers.gradleProperty('canonicalRuntimePin').orElse('').get()
 def customRuntime = providers.gradleProperty('canonicalRuntimeEndpoint').isPresent()
+if (android7Compat && !customRuntime) {
+    throw new GradleException('Supply the school runtime endpoint and its public key pin for the Android 7 profile.')
+}
 if (customRuntime != providers.gradleProperty('canonicalRuntimePin').isPresent() ||
         (customRuntime && !(runtimePin ==~ /[a-f0-9]{64}/))) {
     throw new GradleException('Supply an HTTPS runtime endpoint and its SHA-256 public key pin together.')
@@ -26,8 +35,14 @@ android {
         applicationId 'cn.mashangchengzhang.studentmanager'
         minSdk 24
         targetSdk 35
-        versionCode classboardCompat ? 93 : 92
-        versionName classboardCompat ? '4.14.0-classboard-layout' : '4.14.0-tablet-runtime'
+        if (android7Compat) {
+            versionCode 98
+            versionName '4.15.3-android7'
+        } else {
+            versionCode classboardCompat ? 95 : 94
+            versionName classboardCompat ? '4.15.0-classboard-layout' : '4.15.0-tablet-runtime'
+        }
+        buildConfigField 'String', 'APK_UPDATE_BASE_URL', groovy.json.JsonOutput.toJson(apkUpdateBaseUrl)
         buildConfigField 'String', 'CANONICAL_RUNTIME_ENDPOINT', groovy.json.JsonOutput.toJson(runtimeEndpoint)
         buildConfigField 'String', 'CANONICAL_RUNTIME_PIN', groovy.json.JsonOutput.toJson(runtimePin)
 
@@ -54,7 +69,7 @@ android {
     buildFeatures { buildConfig true }
     // Same candidate JS sources in Node tests and Android assets; no copied fork.
     sourceSets.main.assets.srcDir(rootProject.file('server/management/tablet'))
-    if (classboardCompat) {
+    if (classboardCompat || android7Compat) {
         def compatAssets = layout.buildDirectory.dir('generated/classboard-assets').get().asFile
         if (!new File(compatAssets, 'index.html').isFile()) {
             throw new GradleException('Run app/compat/classboard/prepare.py with esbuild first.')
