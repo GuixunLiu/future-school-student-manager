@@ -1,4 +1,4 @@
-"""Owner balance corrections and campus requests; teachers never edit balances."""
+"""Balance corrections, opening amounts and campus requests."""
 import hashlib
 import json
 
@@ -31,7 +31,21 @@ class BalancePermissions:
             raise Problem(404, 'student_missing', '未找到学生或已核对的期初余额')
         return balance
 
-    def _apply_balance_adjustment(self, db, actor, student_id, balance, data, reference):
+    @staticmethod
+    def _write_opening_balance(db, actor, student_id, units, source_ref, event_ref, reason, now):
+        org_id, ledger_id = actor['org_id'], uid()
+        db.execute("""INSERT INTO opening_balances(org_id,student_id,units,source,review_ref)
+            VALUES(%s,%s,%s,'manual_review',%s)""", (org_id, student_id, units, source_ref))
+        db.execute('INSERT INTO student_balances VALUES(%s,%s,%s,1,%s)', (org_id, student_id, units, now))
+        db.execute("""INSERT INTO balance_ledger
+            (id,org_id,student_id,kind,source_event_id,previous_units,units_delta,units,
+             previous_revision,revision,actor_type,actor_id,reason,created_at)
+            VALUES(%s,%s,%s,'opening',%s,0,%s,%s,0,1,'user',%s,%s,%s)""",
+            (ledger_id, org_id, student_id, event_ref, units, units, actor['id'], reason, now))
+        return ledger_id
+
+    def _apply_balance_adjustment(self, db, actor, student_id, balance, data, reference, *,
+                                  audit_action='owner_balance_adjusted'):
         if balance['revision'] != data['expected_revision']:
             raise Problem(409, 'balance_changed', '余额已更新，请刷新后重新核对')
         if balance['units'] == data['units']:
@@ -47,7 +61,7 @@ class BalancePermissions:
             (ledger_id, actor['org_id'], student_id, reference, balance['units'],
              data['units']-balance['units'], data['units'], balance['revision'], revision,
              actor['id'], data['reason'], now))
-        self._audit(db, actor, 'owner_balance_adjusted', ledger_id,
+        self._audit(db, actor, audit_action, ledger_id,
                     {'student_id': student_id, 'previous_units': balance['units'],
                      'units': data['units'], 'reason': data['reason']}, now)
         return dict(student_id=student_id, units=data['units'], revision=revision,
@@ -57,7 +71,9 @@ class BalancePermissions:
         reference = data['command_ref']
         hashed = digest('owner_balance', dict(data, student_id=student_id))
         def run(db, actor):
-            self._require_owner(actor)
+            if actor.get('owner_manages_operations'):
+                raise Problem(403, 'balance_request_required', '请由校区提交申请后交绩效审核员核对')
+            self._require_organization_administrator(actor)
             self._balance_input(data)
             self._lock_command(db, actor, reference)
             prior = self._prior(db, actor, reference, hashed)
@@ -71,8 +87,11 @@ class BalancePermissions:
 
     def balance_requests(self, token):
         def run(db, actor):
-            if not {'owner', 'campus_admin'} & actor['roles']:
-                raise Problem(403, 'balance_request_required', '需要校区管理员或老板权限')
+            allowed = {'owner', 'account_admin', 'campus_admin'}
+            if actor.get('owner_manages_operations'):
+                allowed.add('performance_reviewer')
+            if not allowed & actor['roles']:
+                raise Problem(403, 'balance_request_required', '没有课时调整申请的查看权限')
             rows = db.execute('''SELECT r.id,r.student_id,s.name AS student_name,s.external_ref,
                     r.campus_id,c.name AS campus_name,r.units,r.previous_units,r.balance_revision,
                     r.reason,r.status,r.version,r.requested_at,u.display_name AS requested_by_name,
@@ -125,7 +144,10 @@ class BalancePermissions:
 
     def decide_balance_request(self, token, request_id, data):
         def run(db, actor):
-            self._require_owner(actor)
+            if actor.get('owner_manages_operations'):
+                self._require_payroll_reviewer(actor)
+            else:
+                self._require_organization_administrator(actor)
             if data['action'] not in {'approved', 'rejected'} or not data['reason'].strip():
                 raise Problem(422, 'invalid_balance_decision', '请核对审批状态并填写说明')
             target = db.execute('SELECT student_id FROM balance_adjustment_requests WHERE org_id=%s AND id=%s',

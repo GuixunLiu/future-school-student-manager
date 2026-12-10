@@ -13,6 +13,150 @@ tags:
   - name: admin
   - name: wechat
 paths:
+  /v1/teacher/students:
+    get:
+      operationId: teacherStudents
+      description: 获取任教班级、在读学生和人脸录入状态。
+      responses:
+        '200': { $ref: '#/components/responses/Object' }
+    post:
+      operationId: teacherCreateStudent
+      description: 按唯一学号将学生加入本人的任教班级，并登记核对后的期初课时。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [class_id, name, external_ref, opening_units, command_ref]
+              properties:
+                class_id: { type: string }
+                name: { type: string }
+                external_ref: { type: string }
+                opening_units: { type: integer }
+                command_ref: { type: string }
+      responses:
+        '201': { $ref: '#/components/responses/Object' }
+  /v1/teacher/students/{student_id}/balance:
+    put:
+      operationId: teacherAdjustStudentBalance
+      description: 按当前余额版本保存本班学生核对后的剩余课时总额和调整原因。
+      parameters:
+        - { name: student_id, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [class_id, units, expected_revision, reason, command_ref]
+              properties:
+                class_id: { type: string }
+                units: { type: integer }
+                expected_revision: { type: integer, minimum: 0 }
+                reason: { type: string }
+                command_ref: { type: string }
+      responses:
+        '200': { $ref: '#/components/responses/Object' }
+  /v1/teacher/students/{student_id}/face-profile:
+    put:
+      operationId: teacherRosterFaceProfile
+      description: 教师可在已开放的任课班级为在读学生首次录入人脸。要求核验学生及监护人授权。
+      parameters:
+        - { name: student_id, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [class_id, model_version, descriptors, consent_ref, identity_confirmed, command_ref]
+              properties:
+                class_id: { type: string }
+                model_version: { type: string }
+                descriptors:
+                  type: array
+                  minItems: 3
+                  maxItems: 3
+                  items:
+                    type: array
+                    items: { type: number }
+                consent_ref: { type: string }
+                identity_confirmed: { const: true }
+                command_ref: { type: string }
+      responses:
+        '200': { $ref: '#/components/responses/Object' }
+        '201': { $ref: '#/components/responses/Object' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+  /v1/workbench/kpi:
+    get:
+      operationId: workbenchKpi
+      description: 返回本机构已发布的月份及当前用户本人的结果。未指定月份时使用最新一期。
+      parameters:
+        - { name: month, in: query, schema: { type: string, example: "2026-10" } }
+      responses:
+        '200': { $ref: '#/components/responses/Object' }
+  /v1/workbench/kpi-template:
+    get:
+      operationId: workbenchKpiTemplate
+      description: 绩效审核员可下载包含分数明细和排名区域的空白 Excel 模板。
+      responses:
+        '200': { description: Excel 模板 }
+  /v1/workbench/kpi-import:
+    put:
+      operationId: importWorkbenchKpi
+      description: 绩效审核员上传至多 1 MB 的 Excel。双表按校区和教师姓名匹配，旧模板按登录账号匹配。
+      parameters:
+        - { name: month, in: query, required: true, schema: { type: string, example: "2026-10" } }
+      requestBody:
+        required: true
+        content:
+          application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
+            schema: { type: string, format: binary }
+      responses:
+        '200': { $ref: '#/components/responses/Object' }
+  /v1/workbench/kpi-campus-image:
+    put:
+      operationId: stageWorkbenchKpiCampusImage
+      description: 绩效审核员暂存导入记录对应的单个校区总表。校区必须出现在本人待发布名单中。
+      parameters:
+        - { name: draft, in: query, required: true, schema: { type: string } }
+        - { name: campus, in: query, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          image/jpeg:
+            schema: { type: string, format: binary }
+      responses:
+        '200': { $ref: '#/components/responses/Object' }
+  /v1/workbench/kpi-publish:
+    put:
+      operationId: publishWorkbenchKpi
+      description: 绩效审核员将自己的预览、全校总表和该期各校区总表同时发布。
+      parameters:
+        - { name: draft, in: query, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          image/jpeg:
+            schema: { type: string, format: binary }
+      responses:
+        '200': { $ref: '#/components/responses/Object' }
+  /v1/workbench/kpi-image:
+    get:
+      operationId: workbenchKpiImage
+      description: 教师读取本人常驻校区的总表图片。老板和绩效审核员可读取全校总表。接口核验机构、月份和发布版本。
+      parameters:
+        - { name: month, in: query, required: true, schema: { type: string, example: "2026-10" } }
+        - { name: revision, in: query, required: true, schema: { type: integer, minimum: 1 } }
+      responses:
+        '200':
+          description: 当前用户获准查看的 KPI 总表图片
+          content:
+            image/jpeg:
+              schema: { type: string, format: binary }
   /health/ready:
     get:
       security: []
@@ -807,14 +951,14 @@ paths:
     get:
       tags: [admin]
       operationId: adminClasses
-      description: 已实现。返回班级资料版本、在读和总人数以及当前任课教师编号。
+      description: 已实现。返回班级资料版本、在读和总人数以及按相同顺序排列的任课教师编号和姓名。
       responses:
         '200': { $ref: '#/components/responses/Object' }
         '403': { $ref: '#/components/responses/Error' }
     post:
       tags: [admin]
       operationId: adminCreateClass
-      description: 已实现。按启用课程创建机构内唯一名称的班级，初始资料版本为0；安全重复返回200。
+      description: 按启用课程创建机构内唯一名称的班级。可同时安排单教师、同堂或每周轮换授课。安全重复返回200。
       requestBody:
         required: true
         content:
@@ -826,6 +970,23 @@ paths:
               properties:
                 name: { type: string, minLength: 1, maxLength: 80 }
                 course_id: { type: string, minLength: 1, maxLength: 80 }
+                campus_id: { type: string, minLength: 1, maxLength: 80 }
+                schedule:
+                  type: object
+                  additionalProperties: false
+                  required: [teacher_id, first_date, start_time, end_time]
+                  properties:
+                    teacher_id: { type: string, minLength: 1, maxLength: 80 }
+                    mode:
+                      type: string
+                      enum: [single, joint, alternating]
+                      default: single
+                    second_teacher_id: { type: string, minLength: 1, maxLength: 80 }
+                    first_date: { type: string, format: date }
+                    start_time: { type: string, pattern: '^\d{2}:\d{2}$' }
+                    end_time: { type: string, pattern: '^\d{2}:\d{2}$' }
+                    interval_weeks: { type: integer, default: 1, minimum: 1, maximum: 2 }
+                  description: 两种双教师模式均须选择第二位教师。每周轮换从第一位教师开始，间隔须为1。同堂课共享签到名单，两位教师分别按全额结算。
                 reason: { type: string, minLength: 1, maxLength: 200 }
                 command_ref: { $ref: '#/components/schemas/EventRef' }
       responses:
@@ -985,6 +1146,7 @@ paths:
               properties:
                 student_id: { type: string, minLength: 1, maxLength: 80 }
                 course_id: { type: string, minLength: 1, maxLength: 80 }
+                followup_teacher_id: { type: string, minLength: 1, maxLength: 80, description: 实收金额大于零时须指定跟进老师，每笔计入 50 元续费奖励 }
                 units_added: { type: integer, minimum: 1, maximum: 11000000 }
                 amount_cents: { type: integer, minimum: 0, maximum: 100000000 }
                 unit_price_cents: { type: integer, minimum: 0, maximum: 100000000 }

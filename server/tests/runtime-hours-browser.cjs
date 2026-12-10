@@ -5,6 +5,7 @@ const {chromium}=require('playwright');
 const assets=path.resolve(__dirname,'../management/web');
 async function verify(browser,scale){
  const page=await browser.newPage({viewport:{width:390,height:844},isMobile:true,hasTouch:true});
+ page.setDefaultTimeout(8000);
  const errors=[],writes=[];let balance=35*scale;
  page.on('pageerror',error=>errors.push(error.message));
  const student=()=>({id:'s',name:'虚构学生',external_ref:'fiction-s',active:true,class_ids:['c'],class_names:['虚构班'],balance_units:balance,balance_revision:1});
@@ -21,11 +22,11 @@ async function verify(browser,scale){
   }
   const responses={
    '/v1/auth/login':{access_token:'fiction'},
-   '/v1/me':{display_name:'虚构管理员',roles:['admin'],web_hour_unit_scale:scale,web_face_enabled:false},
-   '/v1/admin/classes':{items:[{id:'c',name:'虚构班',course_id:'co',course_name:'虚构课',course_active:true}]},
+   '/v1/me':{display_name:'虚构管理员',roles:['campus_admin'],campus_id:'north',campus_name:'虚构校区',web_hour_unit_scale:scale,web_face_enabled:false},
+   '/v1/admin/classes':{items:[{id:'c',name:'虚构班',campus_id:'north',course_id:'co',course_name:'虚构课',course_active:true}]},
    '/v1/admin/devices':{items:[]},'/v1/admin/students':{items:[student(),{id:'pending',name:'待核对学生',active:true,class_ids:[],balance_units:null}]},
    '/v1/admin/courses':{items:[{id:'co',name:'虚构课',content:'测试',active:true,unit_price_cents:2000}]},
-   '/v1/admin/teachers':{items:[{id:'t',login:'fiction',display_name:'虚构教师',class_ids:['c']}]},
+   '/v1/admin/teachers':{items:[{id:'t',login:'fiction',display_name:'虚构教师',campus_id:'north',class_ids:['c']}]},
    '/v1/admin/lessons':{items:[],date:'2026-11-16',server_time:1},
    '/v1/admin/schedule-templates':{items:[]},
    '/v1/admin/report-runs':{items:[]},
@@ -42,29 +43,35 @@ async function verify(browser,scale){
   await page.goto('http://192.0.2.10:8080/runtime');
   await page.getByLabel('账号',{exact:true}).fill('fiction');await page.getByLabel('密码',{exact:true}).fill('fixture');
   await page.getByRole('button',{name:'登录',exact:true}).click();
-  await page.getByRole('button',{name:'续费登记',exact:true}).click();
+  await page.getByRole('button',{name:'功能菜单',exact:true}).click();
+  await page.locator('#workbench-menu').getByRole('button',{name:'续费登记',exact:true}).click();
   await page.locator('.renewal-balance').filter({hasText:/^35 课时/}).waitFor();
   assert.equal(await page.locator('[data-action=renew][data-student-id=pending]').isDisabled(),true);
   await page.locator('[data-action=renew][data-student-id=s]').click();
   await page.getByLabel('续费课时',{exact:true}).fill('10');
   assert.equal(await page.getByLabel('实收金额（元）',{exact:true}).inputValue(),'200.00');
+  await page.getByLabel('跟进老师',{exact:true}).selectOption('t');
   await page.getByLabel('业务来源编号',{exact:true}).fill('fiction-renew');
   await page.getByRole('checkbox').check();
   await page.getByRole('button',{name:'确认续费并入账',exact:true}).click();
   await page.locator('.renewal-balance').filter({hasText:/^45 课时/}).waitFor();
   assert.equal(writes[0].units_added,10*scale);
   assert.equal(writes[0].amount_cents,20000);
+  assert.equal(writes[0].followup_teacher_id,'t');
   await page.evaluate(()=>adminEnrollmentDashboard());
   await page.getByLabel('学生姓名',{exact:true}).fill('虚构新生');await page.getByLabel('学生学号',{exact:true}).fill('fiction-new');
+  await page.getByLabel('年级',{exact:true}).fill('五年级');await page.getByLabel('联系电话',{exact:true}).fill('01000000000');
+  for(const label of ['推荐教师','体验课教师'])await page.getByLabel(label,{exact:true}).selectOption('t');
   await page.getByLabel('期初课时（允许负数）',{exact:true}).fill(scale===100?'-1.25':'-1');
-  await page.locator('#main').getByLabel('业务来源编号',{exact:true}).fill('fiction-opening');
+  await page.getByLabel('报名或收款凭证编号',{exact:true}).fill('fiction-opening');
   await page.getByRole('checkbox').check();await page.getByRole('button',{name:'确认招新并入班',exact:true}).click();
   await page.waitForFunction(()=>document.getElementById('notice').textContent.includes('虚构提交已捕获'));
   assert.equal(writes.find(w=>w.path==='/v1/admin/students').opening_units,scale===100?-125:-1);
   await page.evaluate(()=>adminScheduleDashboard());
+  await page.getByLabel('授课教师',{exact:true}).selectOption('t');
   await page.getByLabel('统一扣课课时',{exact:true}).fill(scale===100?'1.5':'1');
   await page.getByRole('checkbox').check();await page.getByRole('button',{name:'确认创建课次',exact:true}).click();
-  await page.waitForFunction(()=>!document.querySelector('.schedule-create button[type=submit]')?.disabled);
+  await page.waitForFunction(()=>document.getElementById('notice').textContent.includes('虚构提交已捕获'));
   assert.equal(writes.find(w=>w.path==='/v1/admin/lessons').charge_units,scale===100?150:1);
   await page.evaluate(()=>adminMonthlyReport());
   await page.getByText('+10 课时',{exact:true}).waitFor();

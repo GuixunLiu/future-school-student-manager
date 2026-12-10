@@ -1,5 +1,8 @@
 const {test}=require('node:test');
 const assert=require('node:assert/strict');
+const fs=require('node:fs');
+const path=require('node:path');
+const vm=require('node:vm');
 const queue=require('../management/tablet/checkin-queue.js');
 const bootstrap=require('../management/tablet/runtime-bootstrap.js');
 const runtime=require('../management/tablet/sync-runtime.js');
@@ -64,6 +67,43 @@ test('bootstrap atomically refreshes versions and balances while retaining local
  const state=f.store.snapshot();assert.equal(state.students[0].hours,8.5);assert.equal(state.students[0].face,'KEEP');
  assert.equal(state.transactions[0].reason,'保留本机历史');assert.equal(state.managementSync.students.student.balanceRevision,2);
  assert.equal(state.managementSync.facts.lesson.student.revision,1);assert.equal(state.managementSync.lessons.lesson.state,'scheduled');
+});
+
+test('tablet kiosk refreshes its count from synced website attendance without replaying check-ins',()=>{
+ const f=fixture(),count={textContent:'0'},date='2026-11-01';
+ const initial=f.store.snapshot();
+ initial.managementSync.snapshotAt=f.starts;
+ assert.equal(f.store.compareAndSwap(f.store.read(),JSON.stringify(initial)),true);
+ const context=vm.createContext({
+  state:f.store.snapshot(),committedStateSnapshot:f.disk.raw,localStorage:f.disk,STORAGE_KEY:'test',
+  ManagementSnapshotStore:snapshots,window:{addEventListener(){}},
+  document:{addEventListener(){},getElementById(id){return id==='classSpaceKioskAttendanceCount'?count:null;}},
+  setTimeout(){},setInterval(){},localDate:()=>date,todayAttendance:()=>[],uiIcon:()=>'',invalidatePageCache(){},
+ });
+ for(const name of ['class-space.js','canonical-app.js']){
+  const asset=path.join(__dirname,'../../app/src/main/assets',name);
+  vm.runInContext(fs.readFileSync(asset,'utf8'),context,{filename:asset});
+ }
+ assert.match(context.renderClassSpaceKiosk(),/classSpaceKioskAttendanceCount">0</);
+ const lesson=f.data.lessons[0],student=lesson.students[0];
+ lesson.students.push({...student,student_id:'missing',external_ref:'MISSING',status:'missing'},
+  {...student,student_id:'on-leave',external_ref:'LEAVE',status:'leave'});
+ f.data.lessons.push({...lesson,id:'second-lesson',state:'completed',students:[student]},
+  {...lesson,id:'cancelled-lesson',state:'cancelled',students:[student]},
+  {...lesson,id:'tomorrow-lesson',starts_at:lesson.starts_at+86400,ends_at:lesson.ends_at+86400,students:[student]});
+ const store=context.canonicalStoreForApp();
+ const synced=bootstrap.apply(store,f.data,f.profile);
+ assert.equal(synced.ok,true,synced.code);
+ assert.equal(count.textContent,'2');
+ assert.match(context.renderClassSpaceKiosk(),/classSpaceKioskAttendanceCount">2</);
+ const saved=store.snapshot();
+ assert.equal(saved.attendance.length,0);
+ assert.equal(saved.managementSync.queue.length,0);
+ assert.equal(saved.transactions.length,1);
+ assert.equal(saved.students[0].hours,9);
+ context.state.managementSync.enabled=false;
+ context.todayAttendance=()=>[{}];
+ assert.equal(context.classSpaceKioskAttendanceCount(),1);
 });
 
 test('wrong device snapshot and ambiguous student mapping cannot change local state',()=>{

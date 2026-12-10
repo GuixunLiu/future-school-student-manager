@@ -161,6 +161,7 @@ const base='http://127.0.0.1:18128';
   await page.getByLabel('续费课时',{exact:true}).fill('2');
   assert.equal(await page.getByLabel('实收金额（元）',{exact:true}).inputValue(),'396.00');
   await page.getByLabel('实收金额（元）',{exact:true}).fill('399.99');
+  await page.getByLabel('跟进老师',{exact:true}).selectOption('teacher-a');
   await page.getByLabel('业务发生时间（北京时间）',{exact:true}).fill('1970-01-01T08:00');
   await page.getByLabel('业务来源编号',{exact:true}).fill('fiction-browser-renewal');
   await page.getByLabel('续费说明',{exact:true}).fill('虚构折扣续费');
@@ -171,6 +172,7 @@ const base='http://127.0.0.1:18128';
   await page.getByText(/续费成功：虚构学生甲 · 虚构课程乙，实收 399.99 元，余额 10 → 12 课时/).waitFor();
   const renewalWrite=requests.find(item=>item.url.endsWith('/v1/admin/renewals'));
   assert.deepEqual([renewalWrite.data.course_id,renewalWrite.data.units_added,renewalWrite.data.amount_cents,renewalWrite.data.unit_price_cents],['course-b',2,39999,19800]);
+  assert.equal(renewalWrite.data.followup_teacher_id,'teacher-a');
 
   await page.getByRole('button',{name:'返回设备管理',exact:true}).click();
   await page.getByRole('button',{name:'招新续费月报',exact:true}).click();

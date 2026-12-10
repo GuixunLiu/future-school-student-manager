@@ -30,13 +30,14 @@ import javax.crypto.spec.PSource;
 import javax.crypto.spec.SecretKeySpec;
 import javax.net.ssl.*;
 
-/** Fixed-route pinned client. No token enters JavaScript; no auto-enrolment.
+/** Fixed-route HTTPS client. No token enters JavaScript; no auto-enrolment.
  * Explicit migration tooling must provision a Keystore-encrypted native profile.
  * Existing mirror credentials are never silently reused for canonical writes.
  */
 final class CanonicalSyncTransport {
     interface Callback { void reply(String id, JSONObject response); }
     static final String PREFS="canonical_sync_native_v1", AES="school_canonical_sync_aes_v1", RSA="school_canonical_sync_rsa_v1";
+    private static final String SCHOOL_ORIGIN="https://futuredu.work";
     private final Activity activity;
     private final SharedPreferences prefs;
     private final Callback callback;
@@ -348,7 +349,7 @@ final class CanonicalSyncTransport {
     private static String digest(byte[] value)throws Exception{StringBuilder out=new StringBuilder();for(byte b:MessageDigest.getInstance("SHA-256").digest(value))out.append(String.format(Locale.ROOT,"%02x",b&255));return out.toString();}
     private JSONObject http(JSONObject p,String route,byte[] body)throws Exception{return http(p,route,body,65536);}
     private JSONObject http(JSONObject p,String route,byte[] body,int responseLimit)throws Exception{return http(p.getString("e"),p.getString("t"),route,body,responseLimit);}
-    private JSONObject http(String endpoint,String token,String route,byte[] body,int responseLimit)throws Exception{
+    private SSLSocketFactory pinnedSocketFactory()throws Exception{
         X509TrustManager trust=new X509TrustManager(){
             public X509Certificate[] getAcceptedIssuers(){return new X509Certificate[0];}
             public void checkClientTrusted(X509Certificate[] c,String a)throws java.security.cert.CertificateException{throw new java.security.cert.CertificateException();}
@@ -357,9 +358,13 @@ final class CanonicalSyncTransport {
                 catch(Exception e){throw new java.security.cert.CertificateException("server identity");}
             }};
         SSLContext ssl=SSLContext.getInstance("TLS");ssl.init(null,new TrustManager[]{trust},null);
+        return ssl.getSocketFactory();
+    }
+    private JSONObject http(String endpoint,String token,String route,byte[] body,int responseLimit)throws Exception{
         HttpsURLConnection connection=(HttpsURLConnection)new URL(endpoint+route).openConnection();
         try{
-            connection.setSSLSocketFactory(ssl.getSocketFactory()); // Default hostname verification retained.
+            // Use Android's CA and hostname verification for the school domain across certificate renewals.
+            if(!SCHOOL_ORIGIN.equals(endpoint))connection.setSSLSocketFactory(pinnedSocketFactory());
             connection.setInstanceFollowRedirects(false);connection.setConnectTimeout(8000);connection.setReadTimeout(20000);connection.setUseCaches(false);
             if(token!=null)connection.setRequestProperty("Authorization","Bearer "+token);connection.setRequestProperty("Cookie","");connection.setRequestProperty("Connection","close");connection.setRequestProperty("Accept","application/json");
             if(body!=null){connection.setRequestMethod("POST");connection.setRequestProperty("Content-Type","application/json");connection.setDoOutput(true);connection.setFixedLengthStreamingMode(body.length);try(OutputStream out=connection.getOutputStream()){out.write(body);}}

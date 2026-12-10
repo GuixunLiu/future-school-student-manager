@@ -24,20 +24,21 @@ async function teachingFeesDashboard(admin,period='week',day=chinaToday()){
   try{await teachingFeesDashboard(admin,periodSelect.value,date.value);}
   catch(error){showError(error);}finally{submit.disabled=false;}
  });
- const note=node('p','按已结束课堂的实际签到人数计算。优先使用课程自定义费率。默认 90 分钟每人 ¥3.00、120 分钟每人 ¥4.50，其他时长待核算。','weekly-note');
+ const note=node('p','按实际签到人数计算。周末签到窗口开放期间可查看当前金额，结束后汇总。默认 90 分钟每人 ¥3.00、120 分钟每人 ¥4.50。','weekly-note');
  const list=node('section',undefined,'teaching-fee-list');
  for(const item of data.items){
   const panel=node('details',undefined,'panel'),summary=node('summary');
   summary.append(node('strong',item.display_name+' · '+teachingFeeMoney(item.total_cents)),
-   node('p',(item.campus_name||'未设置校区')+' · '+item.lessons.length+' 节已结束课堂'+(item.unrated_lessons?' · '+item.unrated_lessons+' 节待核算':'')));
+   node('p',(item.campus_name||'未设置校区')+' · '+item.lessons.length+' 条课时费明细'+(item.unrated_lessons?' · '+item.unrated_lessons+' 节待核算':'')));
   panel.open=!admin;panel.append(summary);
   if(!item.lessons.length)panel.append(node('p','本期没有已结束课堂。'));
   else{
    const lessons=node('ul');
    for(const lesson of item.lessons){
-    const time=scheduleDateKey(lesson.starts_at)+' '+lessonTime(lesson.starts_at);
+    const time=lesson.flexible_checkin?flexibleCheckinLabel(lesson):scheduleDateKey(lesson.starts_at)+' '+lessonTime(lesson.starts_at);
     const fee=lesson.rate_cents===null?'待核算':teachingFeeMoney(lesson.rate_cents)+' × '+lesson.arrived_count+' = '+teachingFeeMoney(lesson.total_cents);
-    lessons.append(node('li',time+' · '+lesson.class_name+(lesson.is_substitute?'（代课）':'')+' · '+lesson.duration_minutes+' 分钟 · '+fee));
+    const duration=lesson.flexible_checkin?'':' · '+lesson.duration_minutes+' 分钟';
+    lessons.append(node('li',time+' · '+lesson.class_name+(lesson.is_substitute?'（代课）':'')+duration+' · '+fee));
    }
    panel.append(lessons);
   }

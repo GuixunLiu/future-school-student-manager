@@ -1,0 +1,70 @@
+.wechat-parent {
+  margin-block: clamp(1rem, 6vh, 3rem);
+  overflow-wrap: anywhere;
+}
+.wechat-parent > * + *,
+.parent-child > * + * {
+  margin-top: 1rem;
+}
+.wechat-parent h1,
+.wechat-parent h2,
+.wechat-parent h3 {
+  margin-bottom: 0;
+}
+.wechat-parent input,
+.wechat-parent select,
+.wechat-parent button {
+  min-height: 44px;
+}
+.parent-child {
+  padding-block: 1rem;
+  border-block: 1px solid var(--line);
+}
+.parent-balance {
+  margin-bottom: 0;
+  padding: .75rem 1rem;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--paper);
+}
+.parent-balance dt {
+  font-weight: 600;
+}
+.parent-balance dd {
+  margin: 0;
+  font-size: clamp(1.25rem, 6vw, 1.75rem);
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+.parent-balance dd span {
+  font-size: 1rem;
+}
+.parent-classrooms,
+.parent-progress {
+  padding-inline-start: 1.25rem;
+}
+.parent-classrooms li + li,
+.parent-progress li + li {
+  margin-top: .5rem;
+}
+.parent-classrooms strong,
+.parent-progress strong {
+  font-size: inherit;
+}
+.wechat-parent summary,
+.parent-login-link {
+  display: list-item;
+  min-height: 44px;
+  padding-block: .6rem;
+  color: var(--green);
+  font-weight: 600;
+  cursor: pointer;
+}
+.parent-login-link {
+  display: inline-block;
+}
+.wechat-parent summary:focus-visible,
+.parent-login-link:focus-visible {
+  outline: 3px solid var(--gold);
+  outline-offset: 3px;
+}

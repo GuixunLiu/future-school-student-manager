@@ -522,8 +522,781 @@ INSERT INTO schema_migrations VALUES('runtime-permissions-v2', EXTRACT(EPOCH FRO
 """
 
 
+ACCOUNT_ADMIN_VERSION = 'runtime-account-admin-v1'
+ACCOUNT_ADMIN_SCHEMA = """
+ALTER TABLE organization_staff_access DROP CONSTRAINT organization_staff_access_role_check;
+ALTER TABLE organization_staff_access ADD CONSTRAINT organization_staff_access_role_check
+    CHECK(role IN ('owner','campus_admin','performance_reviewer','account_admin'));
+INSERT INTO schema_migrations VALUES('runtime-account-admin-v1', EXTRACT(EPOCH FROM clock_timestamp())::BIGINT);
+"""
+
+
+STAFF_WORKFLOWS_VERSION = 'runtime-staff-workflows-v1'
+STAFF_WORKFLOWS_SCHEMA = """
+ALTER TABLE enrollment_records ADD COLUMN recommended_teacher_id TEXT,
+    ADD COLUMN trial_teacher_id TEXT,
+    ADD FOREIGN KEY(org_id,recommended_teacher_id) REFERENCES users(org_id,id),
+    ADD FOREIGN KEY(org_id,trial_teacher_id) REFERENCES users(org_id,id),
+    ADD CHECK ((recommended_teacher_id IS NULL) = (trial_teacher_id IS NULL));
+ALTER TABLE course_fee_proposals ADD COLUMN effective_date DATE;
+CREATE TABLE student_class_requests (
+    org_id TEXT NOT NULL,
+    id TEXT NOT NULL,
+    student_id TEXT NOT NULL,
+    source_class_id TEXT NOT NULL,
+    target_class_id TEXT NOT NULL,
+    campus_id TEXT NOT NULL,
+    requester_id TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK(kind IN ('promotion','transfer')),
+    expected_version INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','approved','rejected')),
+    reason TEXT NOT NULL,
+    decision_reason TEXT,
+    created_at BIGINT NOT NULL,
+    decided_at BIGINT,
+    decided_by TEXT,
+    PRIMARY KEY(org_id,id),
+    FOREIGN KEY(org_id,student_id) REFERENCES students(org_id,id),
+    FOREIGN KEY(org_id,source_class_id) REFERENCES classes(org_id,id),
+    FOREIGN KEY(org_id,target_class_id) REFERENCES classes(org_id,id),
+    FOREIGN KEY(org_id,campus_id) REFERENCES campuses(org_id,id),
+    FOREIGN KEY(org_id,requester_id) REFERENCES users(org_id,id),
+    FOREIGN KEY(org_id,decided_by) REFERENCES users(org_id,id),
+    CHECK(source_class_id<>target_class_id)
+);
+CREATE UNIQUE INDEX pending_student_class_request ON student_class_requests(org_id,student_id,source_class_id)
+    WHERE status='pending';
+CREATE TABLE cross_campus_lesson_requests (
+    org_id TEXT NOT NULL,
+    id TEXT NOT NULL,
+    lesson_id TEXT NOT NULL,
+    teacher_id TEXT NOT NULL,
+    host_campus_id TEXT NOT NULL,
+    teacher_campus_id TEXT NOT NULL,
+    requester_id TEXT NOT NULL,
+    expected_version INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','approved','rejected')),
+    reason TEXT NOT NULL,
+    decision_reason TEXT,
+    created_at BIGINT NOT NULL,
+    decided_at BIGINT,
+    decided_by TEXT,
+    PRIMARY KEY(org_id,id),
+    FOREIGN KEY(org_id,lesson_id) REFERENCES lessons(org_id,id),
+    FOREIGN KEY(org_id,teacher_id) REFERENCES users(org_id,id),
+    FOREIGN KEY(org_id,host_campus_id) REFERENCES campuses(org_id,id),
+    FOREIGN KEY(org_id,teacher_campus_id) REFERENCES campuses(org_id,id),
+    FOREIGN KEY(org_id,requester_id) REFERENCES users(org_id,id),
+    FOREIGN KEY(org_id,decided_by) REFERENCES users(org_id,id),
+    CHECK(host_campus_id<>teacher_campus_id)
+);
+CREATE UNIQUE INDEX pending_cross_campus_lesson_request ON cross_campus_lesson_requests(org_id,lesson_id)
+    WHERE status='pending';
+CREATE TABLE teacher_account_requests (
+    org_id TEXT NOT NULL,
+    id TEXT NOT NULL,
+    campus_id TEXT NOT NULL,
+    login TEXT NOT NULL,
+    display_name TEXT NOT NULL,
+    requester_id TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','approved','rejected')),
+    reason TEXT NOT NULL,
+    decision_reason TEXT,
+    created_at BIGINT NOT NULL,
+    decided_at BIGINT,
+    decided_by TEXT,
+    user_id TEXT,
+    PRIMARY KEY(org_id,id),
+    FOREIGN KEY(org_id,campus_id) REFERENCES campuses(org_id,id),
+    FOREIGN KEY(org_id,requester_id) REFERENCES users(org_id,id),
+    FOREIGN KEY(org_id,decided_by) REFERENCES users(org_id,id),
+    FOREIGN KEY(org_id,user_id) REFERENCES users(org_id,id)
+);
+CREATE UNIQUE INDEX pending_teacher_account_request ON teacher_account_requests(org_id,login)
+    WHERE status='pending';
+CREATE TABLE payroll_runs (
+    org_id TEXT NOT NULL REFERENCES organizations(id),
+    month TEXT NOT NULL,
+    published_by TEXT NOT NULL,
+    published_at BIGINT NOT NULL,
+    source_digest TEXT NOT NULL,
+    PRIMARY KEY(org_id,month),
+    FOREIGN KEY(org_id,published_by) REFERENCES users(org_id,id)
+);
+CREATE TABLE payroll_statements (
+    org_id TEXT NOT NULL,
+    month TEXT NOT NULL,
+    teacher_id TEXT NOT NULL,
+    display_name TEXT NOT NULL,
+    fee_cents BIGINT NOT NULL CHECK(fee_cents>=0),
+    adjustment_cents BIGINT NOT NULL,
+    adjustment_reason TEXT,
+    final_cents BIGINT NOT NULL CHECK(final_cents>=0),
+    snapshot JSONB NOT NULL,
+    PRIMARY KEY(org_id,month,teacher_id),
+    FOREIGN KEY(org_id,month) REFERENCES payroll_runs(org_id,month),
+    FOREIGN KEY(org_id,teacher_id) REFERENCES users(org_id,id),
+    CHECK(final_cents=fee_cents+adjustment_cents)
+);
+INSERT INTO schema_migrations VALUES('runtime-staff-workflows-v1', EXTRACT(EPOCH FROM clock_timestamp())::BIGINT);
+"""
+
+
+REGULAR_SCHEDULE_VERSION = 'runtime-regular-schedule-v1'
+REGULAR_SCHEDULE_SCHEMA = """
+ALTER TABLE class_schedule_templates ADD COLUMN automatic_charge_units INTEGER
+    CHECK(automatic_charge_units BETWEEN 1 AND 10000000);
+INSERT INTO schema_migrations VALUES('runtime-regular-schedule-v1', EXTRACT(EPOCH FROM clock_timestamp())::BIGINT);
+"""
+
+SHARED_TEACHING_VERSION = 'runtime-shared-teaching-v1'
+SHARED_TEACHING_SCHEMA = """
+ALTER TABLE classes ADD COLUMN joint_teaching BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE class_schedule_templates ADD COLUMN co_teacher_id TEXT
+    CHECK(co_teacher_id<>teacher_id);
+ALTER TABLE class_schedule_templates ADD FOREIGN KEY(org_id,co_teacher_id) REFERENCES users(org_id,id);
+ALTER TABLE lesson_teachers ADD COLUMN is_co_teacher BOOLEAN NOT NULL DEFAULT FALSE;
+CREATE OR REPLACE VIEW effective_lesson_teachers AS
+    SELECT lt.org_id, lt.lesson_id, lt.user_id, FALSE AS is_substitute
+    FROM lesson_teachers lt
+    WHERE lt.is_co_teacher OR NOT EXISTS (
+        SELECT 1 FROM lesson_substitutions s WHERE s.org_id=lt.org_id AND s.lesson_id=lt.lesson_id
+    )
+    UNION ALL
+    SELECT org_id, lesson_id, user_id, TRUE FROM lesson_substitutions;
+INSERT INTO schema_migrations VALUES('runtime-shared-teaching-v1', EXTRACT(EPOCH FROM clock_timestamp())::BIGINT);
+"""
+
+ANNUAL_PROGRAM_VERSION = 'runtime-annual-program-v1'
+ANNUAL_PROGRAM_SCHEMA = """
+CREATE TABLE annual_programs (
+    id TEXT PRIMARY KEY,
+    org_id TEXT NOT NULL REFERENCES organizations(id),
+    campus_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    annual_fee_cents INTEGER NOT NULL CHECK(annual_fee_cents > 0),
+    created_at BIGINT NOT NULL,
+    UNIQUE(org_id,id),
+    UNIQUE(org_id,campus_id,name),
+    FOREIGN KEY(org_id,campus_id) REFERENCES campuses(org_id,id)
+);
+CREATE TABLE annual_program_classes (
+    org_id TEXT NOT NULL,
+    class_id TEXT NOT NULL,
+    program_id TEXT NOT NULL,
+    teacher_rate_cents INTEGER NOT NULL CHECK(teacher_rate_cents BETWEEN 0 AND 100000000),
+    PRIMARY KEY(org_id,class_id),
+    FOREIGN KEY(org_id,class_id) REFERENCES classes(org_id,id),
+    FOREIGN KEY(org_id,program_id) REFERENCES annual_programs(org_id,id)
+);
+ALTER TABLE lesson_charge_rules DROP CONSTRAINT lesson_charge_rules_charge_units_check,
+    ADD CHECK(charge_units >= 0);
+ALTER TABLE lesson_students DROP CONSTRAINT lesson_students_charge_units_check,
+    ADD CHECK(charge_units >= 0);
+CREATE OR REPLACE VIEW effective_device_classes AS
+    SELECT d.org_id,d.id AS device_id,c.id AS class_id,d.campus_id AS lesson_campus_id
+        FROM devices d JOIN classes c ON c.org_id=d.org_id AND c.campus_id=d.campus_id
+        WHERE d.campus_wide AND NOT EXISTS (
+            SELECT 1 FROM annual_program_classes a WHERE a.org_id=c.org_id AND a.class_id=c.id
+        )
+    UNION ALL
+    SELECT d.org_id,d.id,dc.class_id,NULL::text
+        FROM devices d JOIN device_classes dc ON dc.org_id=d.org_id AND dc.device_id=d.id
+        WHERE NOT d.campus_wide AND NOT EXISTS (
+            SELECT 1 FROM annual_program_classes a WHERE a.org_id=dc.org_id AND a.class_id=dc.class_id
+        );
+INSERT INTO schema_migrations VALUES('runtime-annual-program-v1', EXTRACT(EPOCH FROM clock_timestamp())::BIGINT);
+"""
+
+FLEXIBLE_CHECKIN_VERSION = 'runtime-flexible-checkin-v1'
+FLEXIBLE_CHECKIN_SCHEMA = """
+CREATE TABLE lesson_flexible_checkins (
+    org_id TEXT NOT NULL,
+    lesson_id TEXT NOT NULL,
+    PRIMARY KEY(org_id,lesson_id),
+    FOREIGN KEY(org_id,lesson_id) REFERENCES lessons(org_id,id)
+);
+ALTER TABLE classes ADD COLUMN archived_at BIGINT;
+ALTER TABLE students ADD COLUMN archived_at BIGINT;
+CREATE OR REPLACE VIEW effective_device_classes AS
+    SELECT d.org_id,d.id AS device_id,c.id AS class_id,d.campus_id AS lesson_campus_id
+        FROM devices d JOIN classes c ON c.org_id=d.org_id AND c.campus_id=d.campus_id
+        WHERE d.campus_wide AND c.archived_at IS NULL AND NOT EXISTS (
+            SELECT 1 FROM annual_program_classes a WHERE a.org_id=c.org_id AND a.class_id=c.id
+        )
+    UNION ALL
+    SELECT d.org_id,d.id,dc.class_id,NULL::text
+        FROM devices d JOIN device_classes dc ON dc.org_id=d.org_id AND dc.device_id=d.id
+        JOIN classes c ON c.org_id=dc.org_id AND c.id=dc.class_id
+        WHERE NOT d.campus_wide AND c.archived_at IS NULL AND NOT EXISTS (
+            SELECT 1 FROM annual_program_classes a WHERE a.org_id=dc.org_id AND a.class_id=dc.class_id
+        );
+INSERT INTO schema_migrations VALUES('runtime-flexible-checkin-v1', EXTRACT(EPOCH FROM clock_timestamp())::BIGINT);
+"""
+
+TEMPORARY_TRANSFER_VERSION = 'runtime-temporary-transfer-v1'
+TEMPORARY_TRANSFER_SCHEMA = """
+ALTER TABLE attendance_events DROP CONSTRAINT attendance_events_kind_check,
+    ADD CHECK(kind IN ('tablet_checkin','web_face_checkin','makeup','leave','cancel_leave','revoke',
+                      'temporary_transfer','temporary_transfer_reverted'));
+CREATE TABLE lesson_student_temporary_transfers (
+    org_id TEXT NOT NULL,
+    student_id TEXT NOT NULL,
+    source_lesson_id TEXT NOT NULL,
+    target_lesson_id TEXT NOT NULL,
+    PRIMARY KEY(org_id,source_lesson_id,student_id),
+    UNIQUE(org_id,target_lesson_id,student_id),
+    FOREIGN KEY(org_id,student_id) REFERENCES students(org_id,id),
+    FOREIGN KEY(org_id,source_lesson_id) REFERENCES lessons(org_id,id),
+    FOREIGN KEY(org_id,target_lesson_id) REFERENCES lessons(org_id,id),
+    CHECK(source_lesson_id <> target_lesson_id)
+);
+INSERT INTO schema_migrations VALUES('runtime-temporary-transfer-v1', EXTRACT(EPOCH FROM clock_timestamp())::BIGINT);
+"""
+
+DEVICE_CAMPUS_SCOPE_VERSION = 'runtime-device-campus-scope-v1'
+DEVICE_CAMPUS_SCOPE_SCHEMA = """
+ALTER TABLE devices ADD COLUMN campus_wide BOOLEAN NOT NULL DEFAULT FALSE
+    CHECK(NOT campus_wide OR campus_id IS NOT NULL);
+CREATE VIEW effective_device_classes AS
+    SELECT d.org_id,d.id AS device_id,c.id AS class_id,d.campus_id AS lesson_campus_id
+        FROM devices d JOIN classes c ON c.org_id=d.org_id AND c.campus_id=d.campus_id
+        WHERE d.campus_wide
+    UNION ALL
+    SELECT d.org_id,d.id,dc.class_id,NULL::text
+        FROM devices d JOIN device_classes dc ON dc.org_id=d.org_id AND dc.device_id=d.id
+        WHERE NOT d.campus_wide;
+INSERT INTO schema_migrations VALUES('runtime-device-campus-scope-v1', EXTRACT(EPOCH FROM clock_timestamp())::BIGINT);
+"""
+
+
+WORKBENCH_VERSION = 'runtime-workbench-v1'
+WORKBENCH_SCHEMA = """
+CREATE TABLE workbench_settings (
+    org_id TEXT PRIMARY KEY REFERENCES organizations(id),
+    enrollment_bonus_cents INTEGER CHECK(enrollment_bonus_cents BETWEEN 1 AND 100000000),
+    teacher_options TEXT[] NOT NULL DEFAULT '{}'
+);
+CREATE TABLE workbench_month_deadlines (
+    org_id TEXT NOT NULL REFERENCES organizations(id),
+    month TEXT NOT NULL,
+    last_workday DATE NOT NULL,
+    PRIMARY KEY(org_id,month)
+);
+CREATE TABLE workbench_campus_leads (
+    org_id TEXT NOT NULL,
+    campus_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    PRIMARY KEY(org_id,campus_id),
+    FOREIGN KEY(org_id,campus_id) REFERENCES campuses(org_id,id),
+    FOREIGN KEY(org_id,user_id) REFERENCES users(org_id,id)
+);
+CREATE TABLE workbench_submissions (
+    id TEXT PRIMARY KEY,
+    org_id TEXT NOT NULL REFERENCES organizations(id),
+    kind TEXT NOT NULL,
+    period_key DATE NOT NULL,
+    subject_key TEXT NOT NULL,
+    campus_id TEXT,
+    submitted_by TEXT NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('draft','submitted','returned','approved','published')),
+    payload JSONB NOT NULL,
+    revision INTEGER NOT NULL CHECK(revision>0),
+    note TEXT,
+    updated_at BIGINT NOT NULL,
+    UNIQUE(org_id,id),
+    UNIQUE(org_id,kind,period_key,subject_key),
+    FOREIGN KEY(org_id,campus_id) REFERENCES campuses(org_id,id),
+    FOREIGN KEY(org_id,submitted_by) REFERENCES users(org_id,id)
+);
+CREATE TABLE workbench_submission_history (
+    org_id TEXT NOT NULL,
+    submission_id TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    action TEXT NOT NULL,
+    actor_id TEXT NOT NULL,
+    payload JSONB NOT NULL,
+    note TEXT,
+    created_at BIGINT NOT NULL,
+    PRIMARY KEY(org_id,submission_id,revision),
+    FOREIGN KEY(org_id,submission_id) REFERENCES workbench_submissions(org_id,id),
+    FOREIGN KEY(org_id,actor_id) REFERENCES users(org_id,id)
+);
+CREATE TABLE workbench_pictures (
+    org_id TEXT NOT NULL,
+    submission_id TEXT NOT NULL,
+    id TEXT NOT NULL,
+    media_type TEXT NOT NULL CHECK(media_type IN ('image/png','image/jpeg','image/webp')),
+    content BYTEA NOT NULL,
+    PRIMARY KEY(org_id,submission_id,id),
+    FOREIGN KEY(org_id,submission_id) REFERENCES workbench_submissions(org_id,id)
+);
+CREATE TABLE workbench_picture_uploads (
+    org_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    id TEXT NOT NULL,
+    part_count INTEGER NOT NULL CHECK(part_count BETWEEN 1 AND 4),
+    expires_at BIGINT NOT NULL,
+    PRIMARY KEY(org_id,user_id,id),
+    FOREIGN KEY(org_id,user_id) REFERENCES users(org_id,id)
+);
+CREATE INDEX workbench_picture_uploads_expiry ON workbench_picture_uploads(org_id,expires_at);
+CREATE TABLE workbench_picture_upload_parts (
+    org_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    upload_id TEXT NOT NULL,
+    part INTEGER NOT NULL CHECK(part BETWEEN 0 AND 3),
+    content BYTEA NOT NULL CHECK(octet_length(content) BETWEEN 1 AND 524288),
+    PRIMARY KEY(org_id,user_id,upload_id,part),
+    FOREIGN KEY(org_id,user_id,upload_id) REFERENCES workbench_picture_uploads(org_id,user_id,id) ON DELETE CASCADE
+);
+ALTER TABLE enrollment_records ADD COLUMN workbench_grade TEXT, ADD COLUMN workbench_contact TEXT;
+CREATE TABLE workbench_renewal_details (
+    renewal_id TEXT PRIMARY KEY REFERENCES renewal_records(id),
+    org_id TEXT NOT NULL REFERENCES organizations(id),
+    grade TEXT NOT NULL,
+    contact TEXT NOT NULL,
+    previous_course TEXT NOT NULL
+);
+CREATE TABLE enrollment_bonus_claims (
+    enrollment_id TEXT PRIMARY KEY REFERENCES enrollment_records(id),
+    org_id TEXT NOT NULL,
+    campus_id TEXT NOT NULL,
+    recipient_id TEXT NOT NULL,
+    month TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','confirmed','excluded')),
+    cents INTEGER CHECK(cents BETWEEN 1 AND 100000000),
+    decided_by TEXT,
+    decided_at BIGINT,
+    note TEXT,
+    FOREIGN KEY(org_id,campus_id) REFERENCES campuses(org_id,id),
+    FOREIGN KEY(org_id,recipient_id) REFERENCES users(org_id,id),
+    FOREIGN KEY(org_id,decided_by) REFERENCES users(org_id,id),
+    CHECK((status='confirmed') = (cents IS NOT NULL))
+);
+CREATE INDEX enrollment_bonus_by_month ON enrollment_bonus_claims(org_id,month,status);
+ALTER TABLE payroll_statements DROP CONSTRAINT payroll_statements_check;
+ALTER TABLE payroll_statements ADD COLUMN enrollment_bonus_cents BIGINT NOT NULL DEFAULT 0
+    CHECK(enrollment_bonus_cents>=0);
+ALTER TABLE payroll_statements ADD CHECK(final_cents=fee_cents+adjustment_cents+enrollment_bonus_cents);
+INSERT INTO schema_migrations VALUES('runtime-workbench-v1', EXTRACT(EPOCH FROM clock_timestamp())::BIGINT);
+"""
+
+
+OWNER_DUTIES_VERSION = 'runtime-owner-duties-v1'
+OWNER_DUTIES_SCHEMA = """
+ALTER TABLE organizations ADD COLUMN owner_manages_operations BOOLEAN NOT NULL DEFAULT FALSE;
+DO $$
+BEGIN
+    IF EXISTS (
+        SELECT 1 FROM organizations o
+        WHERE EXISTS (SELECT 1 FROM organization_staff_access a WHERE a.org_id=o.id
+                      AND a.role IN ('owner','account_admin'))
+          AND NOT EXISTS (
+            SELECT 1 FROM organization_staff_access a
+            JOIN users u ON u.org_id=a.org_id AND u.id=a.user_id
+            JOIN user_credentials c ON c.org_id=u.org_id AND c.user_id=u.id
+            WHERE a.org_id=o.id AND a.role='owner' AND u.active AND NOT u.password_reset_required
+          )
+    ) THEN
+        RAISE EXCEPTION 'An active owner with a usable login is required before retiring account administrators';
+    END IF;
+END $$;
+UPDATE organizations o SET owner_manages_operations=TRUE WHERE EXISTS (
+    SELECT 1 FROM organization_staff_access a WHERE a.org_id=o.id AND a.role='owner'
+);
+WITH retired AS (
+    DELETE FROM organization_staff_access a USING organizations o
+    WHERE a.org_id=o.id AND o.owner_manages_operations AND a.role='account_admin'
+    RETURNING a.org_id,a.user_id
+), recorded AS (
+    INSERT INTO audit_log(org_id,actor_type,actor_id,action,entity_id,detail,created_at)
+    SELECT org_id,'system',NULL,'account_admin_retired',user_id,
+           '{"previous_role":"account_admin"}'::jsonb,EXTRACT(EPOCH FROM clock_timestamp())::BIGINT FROM retired
+)
+UPDATE users u SET active=FALSE FROM retired a WHERE u.org_id=a.org_id AND u.id=a.user_id
+    AND NOT EXISTS (SELECT 1 FROM roles r WHERE r.org_id=u.org_id AND r.user_id=u.id AND r.role IN ('teacher','parent'));
+UPDATE auth_sessions s SET revoked_at=EXTRACT(EPOCH FROM clock_timestamp())::BIGINT
+    WHERE s.revoked_at IS NULL AND EXISTS (
+        SELECT 1 FROM audit_log a JOIN organizations o ON o.id=a.org_id
+        WHERE a.org_id=s.org_id AND a.entity_id=s.user_id AND a.action='account_admin_retired'
+            AND o.owner_manages_operations);
+INSERT INTO schema_migrations VALUES('runtime-owner-duties-v1', EXTRACT(EPOCH FROM clock_timestamp())::BIGINT);
+"""
+
+
+KPI_REPORTS_VERSION = 'runtime-kpi-reports-v1'
+KPI_REPORTS_SCHEMA = """
+CREATE TABLE workbench_kpi_reports (
+    org_id TEXT NOT NULL REFERENCES organizations(id),
+    month DATE NOT NULL CHECK(EXTRACT(DAY FROM month)=1),
+    revision INTEGER NOT NULL CHECK(revision>0),
+    payload JSONB NOT NULL,
+    image BYTEA NOT NULL CHECK(octet_length(image) BETWEEN 4 AND 1048576),
+    published_by TEXT NOT NULL,
+    publication_id TEXT NOT NULL,
+    updated_at BIGINT NOT NULL,
+    PRIMARY KEY(org_id,month),
+    UNIQUE(org_id,publication_id),
+    FOREIGN KEY(org_id,published_by) REFERENCES users(org_id,id)
+);
+CREATE TABLE workbench_kpi_drafts (
+    org_id TEXT NOT NULL REFERENCES organizations(id),
+    user_id TEXT NOT NULL,
+    id TEXT NOT NULL,
+    month DATE NOT NULL CHECK(EXTRACT(DAY FROM month)=1),
+    revision INTEGER NOT NULL CHECK(revision>=0),
+    payload JSONB NOT NULL,
+    expires_at BIGINT NOT NULL,
+    PRIMARY KEY(org_id,user_id),
+    FOREIGN KEY(org_id,user_id) REFERENCES users(org_id,id)
+);
+INSERT INTO schema_migrations VALUES('runtime-kpi-reports-v1', EXTRACT(EPOCH FROM clock_timestamp())::BIGINT);
+"""
+
+
+KPI_CAMPUS_IMAGES_VERSION = 'runtime-kpi-campus-images-v1'
+KPI_CAMPUS_IMAGES_SCHEMA = """
+ALTER TABLE workbench_kpi_drafts ADD COLUMN campus_images JSONB NOT NULL DEFAULT '{}';
+CREATE TABLE workbench_kpi_campus_images (
+    org_id TEXT NOT NULL,
+    month DATE NOT NULL,
+    campus_id TEXT NOT NULL,
+    image BYTEA NOT NULL CHECK(octet_length(image) BETWEEN 4 AND 1048576),
+    PRIMARY KEY(org_id,month,campus_id),
+    FOREIGN KEY(org_id,month) REFERENCES workbench_kpi_reports(org_id,month),
+    FOREIGN KEY(org_id,campus_id) REFERENCES campuses(org_id,id)
+);
+INSERT INTO schema_migrations VALUES('runtime-kpi-campus-images-v1', EXTRACT(EPOCH FROM clock_timestamp())::BIGINT);
+"""
+
+
+WECHAT_ATTENDANCE_VERSION = 'runtime-wechat-attendance-v1'
+WECHAT_ATTENDANCE_SCHEMA = """
+CREATE TABLE wechat_parent_invites (
+    token_hash TEXT PRIMARY KEY,
+    org_id TEXT NOT NULL,
+    student_id TEXT NOT NULL,
+    issued_by TEXT NOT NULL,
+    expires_at BIGINT NOT NULL,
+    used_at BIGINT,
+    FOREIGN KEY(org_id,student_id) REFERENCES students(org_id,id),
+    FOREIGN KEY(org_id,issued_by) REFERENCES users(org_id,id)
+);
+CREATE TABLE wechat_parent_sessions (
+    token_hash TEXT PRIMARY KEY,
+    org_id TEXT NOT NULL,
+    openid TEXT NOT NULL,
+    expires_at BIGINT NOT NULL,
+    FOREIGN KEY(org_id,openid) REFERENCES wechat_identities(org_id,openid)
+);
+CREATE INDEX wechat_parent_sessions_expiry ON wechat_parent_sessions(expires_at);
+CREATE INDEX wechat_pending_attendance ON notification_outbox(org_id,next_attempt_at,id)
+    WHERE kind='attendance' AND status='pending';
+INSERT INTO schema_migrations VALUES('runtime-wechat-attendance-v1', EXTRACT(EPOCH FROM clock_timestamp())::BIGINT);
+"""
+
+WECHAT_APPLICATION_VERSION = 'runtime-wechat-parent-applications-v1'
+WECHAT_APPLICATION_SCHEMA = """
+CREATE TABLE wechat_parent_applications (
+    id TEXT PRIMARY KEY,
+    org_id TEXT NOT NULL,
+    openid TEXT NOT NULL,
+    class_id TEXT NOT NULL,
+    campus_name TEXT NOT NULL,
+    class_name TEXT NOT NULL,
+    student_name TEXT NOT NULL,
+    guardian_name TEXT NOT NULL,
+    relationship TEXT NOT NULL CHECK(relationship IN ('父亲','母亲','其他监护人')),
+    created_at BIGINT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','approved','declined')),
+    decided_at BIGINT,
+    decided_by TEXT,
+    student_id TEXT,
+    FOREIGN KEY(org_id,openid) REFERENCES wechat_identities(org_id,openid),
+    FOREIGN KEY(org_id,class_id) REFERENCES classes(org_id,id),
+    FOREIGN KEY(org_id,decided_by) REFERENCES users(org_id,id),
+    FOREIGN KEY(org_id,student_id) REFERENCES students(org_id,id),
+    CHECK((status='pending') = (decided_at IS NULL)),
+    CHECK((status='pending') = (decided_by IS NULL)),
+    CHECK((status='approved') = (student_id IS NOT NULL))
+);
+CREATE INDEX wechat_application_parent ON wechat_parent_applications(org_id,openid,created_at DESC);
+CREATE INDEX wechat_application_teacher ON wechat_parent_applications(org_id,class_id,created_at)
+    WHERE status='pending';
+INSERT INTO schema_migrations VALUES('runtime-wechat-parent-applications-v1', EXTRACT(EPOCH FROM clock_timestamp())::BIGINT);
+"""
+
+WORKBENCH_PICTURE_SIZE_VERSION = 'runtime-workbench-picture-parts-v2'
+WORKBENCH_PICTURE_SIZE_SCHEMA = """
+ALTER TABLE workbench_picture_uploads DROP CONSTRAINT workbench_picture_uploads_part_count_check,
+    ADD CONSTRAINT workbench_picture_uploads_part_count_check CHECK (part_count BETWEEN 1 AND 2047);
+ALTER TABLE workbench_picture_upload_parts DROP CONSTRAINT workbench_picture_upload_parts_part_check,
+    ADD CONSTRAINT workbench_picture_upload_parts_part_check CHECK (part BETWEEN 0 AND 2046);
+INSERT INTO schema_migrations VALUES('runtime-workbench-picture-parts-v2', EXTRACT(EPOCH FROM clock_timestamp())::BIGINT);
+"""
+
+PERSONAL_PROFILE_VERSION = 'runtime-personal-profile-v1'
+PERSONAL_PROFILE_SCHEMA = """
+CREATE TABLE user_personal_profiles (
+    org_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    display_name TEXT NOT NULL CHECK (char_length(btrim(display_name)) BETWEEN 1 AND 80),
+    birth_date DATE,
+    revision INTEGER NOT NULL CHECK (revision > 0),
+    PRIMARY KEY(org_id,user_id),
+    FOREIGN KEY(org_id,user_id) REFERENCES users(org_id,id)
+);
+INSERT INTO schema_migrations VALUES('runtime-personal-profile-v1', EXTRACT(EPOCH FROM clock_timestamp())::BIGINT);
+"""
+
+MULTI_CAMPUS_ADMIN_VERSION = 'runtime-multi-campus-admin-v1'
+MULTI_CAMPUS_ADMIN_SCHEMA = """
+CREATE TABLE campus_admin_additional_access (
+    org_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    campus_id TEXT NOT NULL,
+    PRIMARY KEY(org_id,user_id,campus_id),
+    FOREIGN KEY(org_id,user_id) REFERENCES organization_staff_access(org_id,user_id) ON DELETE CASCADE,
+    FOREIGN KEY(org_id,campus_id) REFERENCES campuses(org_id,id)
+);
+CREATE VIEW effective_campus_admin_access AS
+    SELECT org_id,user_id,campus_id FROM organization_staff_access WHERE role='campus_admin'
+    UNION
+    SELECT x.org_id,x.user_id,x.campus_id FROM campus_admin_additional_access x
+    JOIN organization_staff_access a ON a.org_id=x.org_id AND a.user_id=x.user_id AND a.role='campus_admin';
+INSERT INTO schema_migrations VALUES('runtime-multi-campus-admin-v1', EXTRACT(EPOCH FROM clock_timestamp())::BIGINT);
+"""
+
+KPI_FORMER_STAFF_VERSION = 'runtime-kpi-former-staff-v1'
+KPI_FORMER_STAFF_SCHEMA = """
+CREATE TABLE workbench_kpi_former_staff (
+    org_id TEXT NOT NULL,
+    month DATE NOT NULL CHECK(EXTRACT(DAY FROM month)=1),
+    campus_id TEXT NOT NULL,
+    display_name TEXT NOT NULL CHECK(char_length(btrim(display_name)) BETWEEN 1 AND 80),
+    PRIMARY KEY(org_id,month,campus_id,display_name),
+    FOREIGN KEY(org_id,campus_id) REFERENCES campuses(org_id,id)
+);
+INSERT INTO schema_migrations VALUES('runtime-kpi-former-staff-v1', EXTRACT(EPOCH FROM clock_timestamp())::BIGINT);
+"""
+
+TEACHER_FILING_EXTENSIONS_VERSION = 'runtime-teacher-filing-extensions-v1'
+TEACHER_FILING_EXTENSIONS_SCHEMA = """
+CREATE TABLE workbench_teacher_filing_extensions (
+    org_id TEXT NOT NULL REFERENCES organizations(id),
+    kind TEXT NOT NULL CHECK(kind IN ('teacher_plan','teacher_month')),
+    period_key DATE NOT NULL CHECK(EXTRACT(DAY FROM period_key)=1),
+    closes_on DATE NOT NULL,
+    PRIMARY KEY(org_id,kind,period_key)
+);
+INSERT INTO schema_migrations VALUES('runtime-teacher-filing-extensions-v1',
+    EXTRACT(EPOCH FROM clock_timestamp())::BIGINT);
+"""
+
+REGISTRATION_REWARDS_VERSION = 'runtime-registration-rewards-v1'
+REGISTRATION_REWARDS_SCHEMA = """
+ALTER TABLE enrollment_bonus_claims ADD COLUMN split_teachers BOOLEAN NOT NULL DEFAULT FALSE;
+UPDATE enrollment_bonus_claims b SET split_teachers=TRUE
+    FROM enrollment_records e
+    WHERE e.org_id=b.org_id AND e.id=b.enrollment_id AND b.status='pending'
+      AND e.recommended_teacher_id IS NOT NULL AND e.trial_teacher_id IS NOT NULL;
+ALTER TABLE renewal_records ADD COLUMN followup_teacher_id TEXT,
+    ADD COLUMN renewal_bonus_cents INTEGER NOT NULL DEFAULT 0 CHECK(renewal_bonus_cents>=0),
+    ADD FOREIGN KEY(org_id,followup_teacher_id) REFERENCES users(org_id,id),
+    ADD CHECK((renewal_bonus_cents>0) = (followup_teacher_id IS NOT NULL) AND
+              (renewal_bonus_cents=0 OR amount_cents>0));
+CREATE INDEX renewal_rewards_by_date ON renewal_records(org_id,occurred_at) WHERE renewal_bonus_cents>0;
+ALTER TABLE payroll_statements DROP CONSTRAINT payroll_statements_check;
+ALTER TABLE payroll_statements ADD COLUMN renewal_bonus_cents BIGINT NOT NULL DEFAULT 0 CHECK(renewal_bonus_cents>=0),
+    ADD CONSTRAINT payroll_statements_totals_check
+        CHECK(final_cents=fee_cents+adjustment_cents+enrollment_bonus_cents+renewal_bonus_cents);
+INSERT INTO schema_migrations VALUES('runtime-registration-rewards-v1', EXTRACT(EPOCH FROM clock_timestamp())::BIGINT);
+"""
+
+HISTORICAL_REGISTRATIONS_VERSION = 'runtime-historical-registrations-v1'
+HISTORICAL_REGISTRATIONS_SCHEMA = """
+CREATE TABLE workbench_historical_registrations (
+    id TEXT PRIMARY KEY,
+    org_id TEXT NOT NULL,
+    campus_id TEXT NOT NULL,
+    student_id TEXT,
+    student_name TEXT NOT NULL,
+    course_name TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK(kind IN ('enrollment','renewal')),
+    occurred_on DATE NOT NULL,
+    amount_cents INTEGER NOT NULL CHECK(amount_cents>=0),
+    recommended_teacher TEXT,
+    trial_teacher TEXT,
+    followup_teacher TEXT,
+    source_file TEXT NOT NULL,
+    source_row INTEGER NOT NULL CHECK(source_row>0),
+    source_digest TEXT NOT NULL CHECK(length(source_digest)=64),
+    created_at BIGINT NOT NULL,
+    FOREIGN KEY(org_id,campus_id) REFERENCES campuses(org_id,id),
+    FOREIGN KEY(org_id,student_id) REFERENCES students(org_id,id),
+    UNIQUE(org_id,campus_id,source_digest,source_row)
+);
+CREATE INDEX historical_registrations_by_date ON workbench_historical_registrations(org_id,occurred_on,campus_id);
+INSERT INTO schema_migrations VALUES('runtime-historical-registrations-v1', EXTRACT(EPOCH FROM clock_timestamp())::BIGINT);
+"""
+
+HISTORICAL_REWARDS_VERSION = 'runtime-historical-rewards-v1'
+HISTORICAL_REWARDS_SCHEMA = """
+ALTER TABLE workbench_historical_registrations ADD COLUMN followup_teacher_id TEXT,
+    ADD COLUMN renewal_bonus_cents INTEGER NOT NULL DEFAULT 0 CHECK(renewal_bonus_cents>=0),
+    ADD FOREIGN KEY(org_id,followup_teacher_id) REFERENCES users(org_id,id),
+    ADD CHECK((followup_teacher_id IS NOT NULL) = (renewal_bonus_cents>0)
+              AND (renewal_bonus_cents=0 OR (kind='renewal' AND amount_cents>0)));
+CREATE TABLE workbench_historical_enrollment_rewards (
+    enrollment_id TEXT PRIMARY KEY REFERENCES workbench_historical_registrations(id),
+    org_id TEXT NOT NULL,
+    month TEXT NOT NULL CHECK(month ~ '^[0-9]{4}-(0[1-9]|1[0-2])$'),
+    recommended_teacher_id TEXT NOT NULL,
+    trial_teacher_id TEXT NOT NULL,
+    award_cents INTEGER NOT NULL CHECK(award_cents BETWEEN 1 AND 100000000),
+    status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','confirmed','excluded')),
+    cents INTEGER CHECK(cents BETWEEN 1 AND 100000000),
+    decided_by TEXT,
+    decided_at BIGINT,
+    note TEXT,
+    FOREIGN KEY(org_id,recommended_teacher_id) REFERENCES users(org_id,id),
+    FOREIGN KEY(org_id,trial_teacher_id) REFERENCES users(org_id,id),
+    FOREIGN KEY(org_id,decided_by) REFERENCES users(org_id,id),
+    CHECK((status='confirmed') = (cents IS NOT NULL))
+);
+CREATE INDEX historical_enrollment_rewards_by_month ON workbench_historical_enrollment_rewards(org_id,month,status);
+INSERT INTO schema_migrations VALUES('runtime-historical-rewards-v1', EXTRACT(EPOCH FROM clock_timestamp())::BIGINT);
+"""
+
+
+HISTORICAL_MONTH_DETAILS_VERSION = 'runtime-historical-month-details-v1'
+HISTORICAL_MONTH_DETAILS_SCHEMA = """
+ALTER TABLE workbench_historical_registrations
+    ADD COLUMN month_only BOOLEAN NOT NULL DEFAULT FALSE,
+    ADD COLUMN grade TEXT,
+    ADD COLUMN previous_course TEXT,
+    ADD COLUMN source_channel TEXT,
+    ADD CHECK(NOT month_only OR EXTRACT(DAY FROM occurred_on)=1);
+INSERT INTO schema_migrations VALUES('runtime-historical-month-details-v1', EXTRACT(EPOCH FROM clock_timestamp())::BIGINT);
+"""
+
+
+LESSON_TEACHER_FEE_OVERRIDES_VERSION = 'runtime-lesson-teacher-fee-overrides-v1'
+LESSON_TEACHER_FEE_OVERRIDES_SCHEMA = """
+CREATE TABLE lesson_teacher_fee_overrides (
+    org_id TEXT NOT NULL,
+    lesson_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    rate_cents INTEGER NOT NULL CHECK(rate_cents BETWEEN 0 AND 100000000),
+    reason TEXT NOT NULL CHECK(length(trim(reason)) BETWEEN 1 AND 200),
+    set_by TEXT NOT NULL,
+    updated_at BIGINT NOT NULL,
+    PRIMARY KEY(org_id, lesson_id, user_id),
+    FOREIGN KEY(org_id, lesson_id) REFERENCES lessons(org_id, id),
+    FOREIGN KEY(org_id, user_id) REFERENCES users(org_id, id),
+    FOREIGN KEY(org_id, set_by) REFERENCES users(org_id, id)
+);
+INSERT INTO schema_migrations VALUES('runtime-lesson-teacher-fee-overrides-v1',
+    EXTRACT(EPOCH FROM clock_timestamp())::BIGINT);
+"""
+
+
+STUDENT_LONG_ABSENCES_VERSION = 'runtime-student-long-absences-v1'
+STUDENT_LONG_ABSENCES_SCHEMA = """
+CREATE TABLE student_long_absences (
+    org_id TEXT NOT NULL,
+    id TEXT NOT NULL,
+    student_id TEXT NOT NULL,
+    source_class_id TEXT NOT NULL,
+    source_enrollment_id TEXT NOT NULL,
+    campus_id TEXT NOT NULL,
+    requester_id TEXT,
+    reason TEXT NOT NULL CHECK(length(trim(reason)) BETWEEN 1 AND 200),
+    created_at BIGINT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','approved','rejected','restored')),
+    decision_reason TEXT,
+    decided_by TEXT,
+    decided_at BIGINT,
+    restored_class_id TEXT,
+    restored_by TEXT,
+    restored_at BIGINT,
+    PRIMARY KEY (org_id,id),
+    FOREIGN KEY (org_id,student_id) REFERENCES students(org_id,id),
+    FOREIGN KEY (org_id,source_class_id) REFERENCES classes(org_id,id),
+    FOREIGN KEY (org_id,source_enrollment_id) REFERENCES student_class_enrollments(org_id,id),
+    FOREIGN KEY (org_id,campus_id) REFERENCES campuses(org_id,id),
+    FOREIGN KEY (org_id,requester_id) REFERENCES users(org_id,id),
+    FOREIGN KEY (org_id,decided_by) REFERENCES users(org_id,id),
+    FOREIGN KEY (org_id,restored_class_id) REFERENCES classes(org_id,id),
+    FOREIGN KEY (org_id,restored_by) REFERENCES users(org_id,id)
+);
+CREATE UNIQUE INDEX student_long_absences_open ON student_long_absences(org_id,student_id,source_class_id)
+    WHERE status IN ('pending','approved');
+CREATE INDEX student_long_absences_campus_status ON student_long_absences(org_id,campus_id,status,created_at);
+
+-- Only import explicit historic pauses tied to a closed enrollment that has not been reopened.
+WITH historical AS (
+    SELECT DISTINCT ON (e.org_id,e.student_id,e.class_id)
+        e.org_id,e.student_id,e.class_id,e.id AS enrollment_id,c.campus_id,
+        a.seq,a.created_at,u.id AS decided_by
+    FROM audit_log a JOIN student_class_enrollments e
+        ON e.org_id=a.org_id AND e.student_id=a.entity_id AND e.left_at IS NOT NULL
+    JOIN classes c ON c.org_id=e.org_id AND c.id=e.class_id AND c.campus_id IS NOT NULL
+    JOIN students s ON s.org_id=e.org_id AND s.id=e.student_id AND s.archived_at IS NULL
+    LEFT JOIN users u ON u.org_id=a.org_id AND u.id=a.actor_id AND a.actor_type='user'
+    WHERE a.detail->>'reason'='长期不来'
+      AND ((a.action='class_student_paused' AND (a.detail->>'enrollment_id'=e.id
+           OR (a.detail->>'class_id'=e.class_id AND e.left_at=a.created_at)))
+        OR (a.action='admin_student_updated' AND a.detail->>'active'='false'
+            AND (a.detail->'previous_class_ids') ? e.class_id AND e.left_at=a.created_at))
+      AND NOT EXISTS (SELECT 1 FROM student_class_enrollments newer
+          WHERE newer.org_id=e.org_id AND newer.student_id=e.student_id AND newer.class_id=e.class_id
+            AND newer.id<>e.id AND (newer.left_at IS NULL OR newer.joined_at>=e.left_at))
+    ORDER BY e.org_id,e.student_id,e.class_id,a.created_at DESC,a.seq DESC
+)
+INSERT INTO student_long_absences(org_id,id,student_id,source_class_id,source_enrollment_id,campus_id,
+    reason,created_at,status,decision_reason,decided_by,decided_at)
+SELECT org_id,'historical-'||seq||'-'||md5(enrollment_id),student_id,class_id,enrollment_id,campus_id,
+       '长期不来',created_at,'approved','从历史操作记录补录',decided_by,created_at
+FROM historical;
+
+INSERT INTO schema_migrations VALUES('runtime-student-long-absences-v1',
+    EXTRACT(EPOCH FROM clock_timestamp())::BIGINT);
+"""
+
+
+WEEKLY_PLAN_LEADS_VERSION = 'runtime-weekly-plan-leads-v1'
+WEEKLY_PLAN_LEADS_SCHEMA = """
+CREATE TABLE workbench_weekly_plan_leads (
+    org_id TEXT NOT NULL,
+    campus_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    PRIMARY KEY(org_id,campus_id),
+    FOREIGN KEY(org_id,campus_id) REFERENCES campuses(org_id,id),
+    FOREIGN KEY(org_id,user_id) REFERENCES users(org_id,id)
+);
+INSERT INTO schema_migrations VALUES('runtime-weekly-plan-leads-v1', EXTRACT(EPOCH FROM clock_timestamp())::BIGINT);
+"""
+
+
+TEACHER_PLAN_ACCOUNT_EXTENSIONS_VERSION = 'runtime-teacher-plan-account-extensions-v1'
+TEACHER_PLAN_ACCOUNT_EXTENSIONS_SCHEMA = """
+CREATE TABLE workbench_teacher_plan_account_extensions (
+    org_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    period_key DATE NOT NULL CHECK(EXTRACT(DAY FROM period_key)=1),
+    closes_on DATE NOT NULL CHECK(closes_on>period_key),
+    PRIMARY KEY(org_id,user_id,period_key),
+    FOREIGN KEY(org_id,user_id) REFERENCES users(org_id,id)
+);
+INSERT INTO schema_migrations VALUES('runtime-teacher-plan-account-extensions-v1',
+    EXTRACT(EPOCH FROM clock_timestamp())::BIGINT);
+"""
+
+
 def upgrade_staff_schema(connection):
-    """Apply the additive migration in a transaction on an initialized runtime."""
+    """Apply runtime migrations in a transaction on an initialized database."""
     with connection.transaction():
         connection.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (STAFF_FEATURES_VERSION,))
         if not connection.execute("SELECT 1 FROM schema_migrations WHERE version='fresh-start-runtime-v2'").fetchone():
@@ -531,7 +1304,34 @@ def upgrade_staff_schema(connection):
         for version, schema in ((STAFF_FEATURES_VERSION, STAFF_FEATURES_SCHEMA),
                                 ('runtime-course-fees-v1', COURSE_FEE_SCHEMA),
                                 ('runtime-campus-access-v1', CAMPUS_ACCESS_SCHEMA),
-                                (PERMISSION_ALIGNMENT_VERSION, PERMISSION_ALIGNMENT_SCHEMA)):
+                                (PERMISSION_ALIGNMENT_VERSION, PERMISSION_ALIGNMENT_SCHEMA),
+                                (ACCOUNT_ADMIN_VERSION, ACCOUNT_ADMIN_SCHEMA),
+                                (STAFF_WORKFLOWS_VERSION, STAFF_WORKFLOWS_SCHEMA),
+                                (REGULAR_SCHEDULE_VERSION, REGULAR_SCHEDULE_SCHEMA),
+                                (DEVICE_CAMPUS_SCOPE_VERSION, DEVICE_CAMPUS_SCOPE_SCHEMA),
+                                (WORKBENCH_VERSION, WORKBENCH_SCHEMA),
+                                (OWNER_DUTIES_VERSION, OWNER_DUTIES_SCHEMA),
+                                (KPI_REPORTS_VERSION, KPI_REPORTS_SCHEMA),
+                                (KPI_CAMPUS_IMAGES_VERSION, KPI_CAMPUS_IMAGES_SCHEMA),
+                                (SHARED_TEACHING_VERSION, SHARED_TEACHING_SCHEMA),
+                                (ANNUAL_PROGRAM_VERSION, ANNUAL_PROGRAM_SCHEMA),
+                                (FLEXIBLE_CHECKIN_VERSION, FLEXIBLE_CHECKIN_SCHEMA),
+                                (TEMPORARY_TRANSFER_VERSION, TEMPORARY_TRANSFER_SCHEMA),
+                                (WECHAT_ATTENDANCE_VERSION, WECHAT_ATTENDANCE_SCHEMA),
+                                (WECHAT_APPLICATION_VERSION, WECHAT_APPLICATION_SCHEMA),
+                                (WORKBENCH_PICTURE_SIZE_VERSION, WORKBENCH_PICTURE_SIZE_SCHEMA),
+                                (PERSONAL_PROFILE_VERSION, PERSONAL_PROFILE_SCHEMA),
+                                (MULTI_CAMPUS_ADMIN_VERSION, MULTI_CAMPUS_ADMIN_SCHEMA),
+                                (KPI_FORMER_STAFF_VERSION, KPI_FORMER_STAFF_SCHEMA),
+                                (TEACHER_FILING_EXTENSIONS_VERSION, TEACHER_FILING_EXTENSIONS_SCHEMA),
+                                (REGISTRATION_REWARDS_VERSION, REGISTRATION_REWARDS_SCHEMA),
+                                (HISTORICAL_REGISTRATIONS_VERSION, HISTORICAL_REGISTRATIONS_SCHEMA),
+                                (HISTORICAL_REWARDS_VERSION, HISTORICAL_REWARDS_SCHEMA),
+                                (HISTORICAL_MONTH_DETAILS_VERSION, HISTORICAL_MONTH_DETAILS_SCHEMA),
+                                (LESSON_TEACHER_FEE_OVERRIDES_VERSION, LESSON_TEACHER_FEE_OVERRIDES_SCHEMA),
+                                (STUDENT_LONG_ABSENCES_VERSION, STUDENT_LONG_ABSENCES_SCHEMA),
+                                (WEEKLY_PLAN_LEADS_VERSION, WEEKLY_PLAN_LEADS_SCHEMA),
+                                (TEACHER_PLAN_ACCOUNT_EXTENSIONS_VERSION, TEACHER_PLAN_ACCOUNT_EXTENSIONS_SCHEMA)):
             if not connection.execute('SELECT 1 FROM schema_migrations WHERE version=%s', (version,)).fetchone():
                 connection.execute(schema)
 
@@ -542,12 +1342,31 @@ def full_schema():
     if lines[0] != "BEGIN;" or lines[-1] != "COMMIT;":
         raise ValueError("Unexpected base schema wrapper")
     return ("\n".join(lines[1:-1]) + "\n" + POSTGRES_RUNTIME_SCHEMA + STAFF_FEATURES_SCHEMA
-            + COURSE_FEE_SCHEMA + CAMPUS_ACCESS_SCHEMA + PERMISSION_ALIGNMENT_SCHEMA)
+            + COURSE_FEE_SCHEMA + CAMPUS_ACCESS_SCHEMA + PERMISSION_ALIGNMENT_SCHEMA
+            + ACCOUNT_ADMIN_SCHEMA + STAFF_WORKFLOWS_SCHEMA + REGULAR_SCHEDULE_SCHEMA
+            + DEVICE_CAMPUS_SCOPE_SCHEMA + WORKBENCH_SCHEMA + OWNER_DUTIES_SCHEMA + KPI_REPORTS_SCHEMA
+            + KPI_CAMPUS_IMAGES_SCHEMA + SHARED_TEACHING_SCHEMA + ANNUAL_PROGRAM_SCHEMA + FLEXIBLE_CHECKIN_SCHEMA
+            + TEMPORARY_TRANSFER_SCHEMA + WECHAT_ATTENDANCE_SCHEMA + WECHAT_APPLICATION_SCHEMA
+            + WORKBENCH_PICTURE_SIZE_SCHEMA + PERSONAL_PROFILE_SCHEMA + MULTI_CAMPUS_ADMIN_SCHEMA
+            + KPI_FORMER_STAFF_SCHEMA + TEACHER_FILING_EXTENSIONS_SCHEMA + REGISTRATION_REWARDS_SCHEMA
+            + HISTORICAL_REGISTRATIONS_SCHEMA + HISTORICAL_REWARDS_SCHEMA + HISTORICAL_MONTH_DETAILS_SCHEMA
+            + LESSON_TEACHER_FEE_OVERRIDES_SCHEMA + STUDENT_LONG_ABSENCES_SCHEMA + WEEKLY_PLAN_LEADS_SCHEMA
+            + TEACHER_PLAN_ACCOUNT_EXTENSIONS_SCHEMA)
 
 
 REQUIRED_MIGRATIONS = ('fresh-start-runtime-v2', STAFF_FEATURES_VERSION,
-                       'runtime-course-fees-v1', 'runtime-campus-access-v1', PERMISSION_ALIGNMENT_VERSION)
-REQUIRED_TABLES = tuple(re.findall(r'CREATE TABLE ([a-z_]+)\s*\(', full_schema()))
+                       'runtime-course-fees-v1', 'runtime-campus-access-v1', PERMISSION_ALIGNMENT_VERSION,
+                       ACCOUNT_ADMIN_VERSION, STAFF_WORKFLOWS_VERSION, REGULAR_SCHEDULE_VERSION,
+                       DEVICE_CAMPUS_SCOPE_VERSION, WORKBENCH_VERSION, OWNER_DUTIES_VERSION, KPI_REPORTS_VERSION,
+                       KPI_CAMPUS_IMAGES_VERSION, SHARED_TEACHING_VERSION, ANNUAL_PROGRAM_VERSION,
+                       FLEXIBLE_CHECKIN_VERSION, TEMPORARY_TRANSFER_VERSION, WECHAT_ATTENDANCE_VERSION,
+                       WECHAT_APPLICATION_VERSION, WORKBENCH_PICTURE_SIZE_VERSION, PERSONAL_PROFILE_VERSION,
+                       MULTI_CAMPUS_ADMIN_VERSION, KPI_FORMER_STAFF_VERSION, TEACHER_FILING_EXTENSIONS_VERSION,
+                       REGISTRATION_REWARDS_VERSION, HISTORICAL_REGISTRATIONS_VERSION, HISTORICAL_REWARDS_VERSION,
+                       HISTORICAL_MONTH_DETAILS_VERSION, LESSON_TEACHER_FEE_OVERRIDES_VERSION,
+                       STUDENT_LONG_ABSENCES_VERSION, WEEKLY_PLAN_LEADS_VERSION, TEACHER_PLAN_ACCOUNT_EXTENSIONS_VERSION)
+REQUIRED_TABLES = (*re.findall(r'CREATE TABLE ([a-z_]+)\s*\(', full_schema()), 'effective_device_classes',
+                   'effective_campus_admin_access')
 
 
 def runtime_readiness(connection):
