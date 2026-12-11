@@ -33,7 +33,7 @@ async function adminDirectoryDashboard(view='students',receipt=null){
  const [studentData,classData,teacherData,courseData]=await Promise.all([api('/v1/admin/students'),api('/v1/admin/classes'),api('/v1/admin/teachers'),api('/v1/admin/courses')]);adminIdentity();const students=studentData.items,classes=classData.items,teachers=teacherData.items,courses=courseData.items;
  const heading=node('div',undefined,'runtime-summary'),copy=node('div');copy.append(node('h1',readOnly?'学生、课程与班级':'学生、课程与班级管理'));
  const actions=node('div',undefined,'toolbar');
- actions.append(button('返回工作台',dashboard,'secondary'),button('刷新',()=>adminDirectoryDashboard(view),'secondary'));
+ actions.append(button('返回工作台',()=>goWorkbenchSection('home'),'secondary workbench-desktop-home'),button('刷新',()=>adminDirectoryDashboard(view),'secondary'));
  if(!readOnly){
   if(hasStaffRole('campus_admin'))actions.append(button('纳新登记',()=>adminEnrollmentDashboard(),'secondary'));
   actions.append(button('新建班级',()=>openDirectoryClass(null,courses,teachers)));
@@ -59,33 +59,55 @@ async function adminDirectoryDashboard(view='students',receipt=null){
  }}
  function renderDirectory(){
   render();
-  if(!readOnly)return;
-  if(ownerManagesOrganization()&&view==='courses')return;
-  if(ownerManagesOrganization()&&view==='classes'){
+  if(readOnly&&ownerManagesOrganization()&&view==='classes'){
    for(const row of content.querySelectorAll('tbody tr')){
     const actions=row.lastElementChild,edit=actions.querySelector('[data-class-id]');
     const item=classes.find(item=>item.id===edit?.dataset.classId);
     actions.replaceChildren();
     if(item&&!item.campus_id)actions.append(button('核对校区归属',()=>openClassCampus(item),'secondary'));
    }
-   return;
+  }else if(readOnly&&!(ownerManagesOrganization()&&view==='courses')){
+   for(const row of content.querySelectorAll('tr'))row.lastElementChild.remove();
   }
-  for(const row of content.querySelectorAll('tr'))row.lastElementChild.remove();
+  workbenchRecordCards(content.querySelector('table'));
  }
  search.addEventListener('input',renderDirectory);renderDirectory();$('main').replaceChildren(...sections);
 }
 
-function directoryDialog(titleText){const content=$('dialog-content');content.replaceChildren();const title=node('h2',titleText);title.id='dialog-title';content.append(title);return content;}
+function directoryDialog(titleText){const content=$('dialog-content');content.replaceChildren();const title=node('h2',titleText);title.id='dialog-title';content.append(title);$('device-dialog').scrollTop=0;return content;}
 function directoryCommandState(form){let serialized='',reference='';return payload=>{const current=JSON.stringify({...payload,command_ref:undefined});if(current!==serialized){serialized=current;reference=runtimeRequestRef();}return{...payload,command_ref:reference};};}
 function directoryConflict(error,view){if(error.status===409){$('device-dialog').close();adminDirectoryDashboard(view).then(()=>notify(error.message)).catch(showError);return true;}return false;}
 function openDirectoryStudent(student,classes){
  const content=directoryDialog('编辑学生 · '+student.name),form=node('form',undefined,'directory-form'),name=field(form,'学生姓名'),external=field(form,'学号');name.value=student.name;name.maxLength=80;external.value=student.external_ref;external.maxLength=80;
- const classLabel=node('label','当前班级（可多选）'),classSelect=node('select');classSelect.setAttribute('aria-label','当前班级');classSelect.required=true;classSelect.multiple=true;classSelect.size=Math.min(6,Math.max(2,classes.length));for(const item of classes){const option=node('option',item.name+' · '+item.course_name);option.value=item.id;option.selected=(student.class_ids||[]).includes(item.id);classSelect.append(option);}classLabel.append(classSelect);form.append(classLabel,node('p','学生可同时报读多个班。Windows 可按住 Ctrl 多选，触屏可直接点选多项。','hint'));
+ const classGroup=node('fieldset',undefined,'workbench-class-picker'),classList=node('div',undefined,'workbench-class-options');
+ classGroup.append(node('legend','当前班级（可多选）'));
+ const classSearch=field(classGroup,'搜索班级','search');classSearch.required=false;
+ const classStatus=node('p',undefined,'workbench-class-status'),classError=node('p',undefined,'workbench-inline-error');
+ classStatus.setAttribute('role','status');classError.setAttribute('role','alert');
+ const options=classes.map(item=>{
+  const label=node('label'),check=node('input'),text=item.name+' · '+item.course_name;
+  check.type='checkbox';check.value=item.id;check.checked=(student.class_ids||[]).includes(item.id);
+  label.append(check,node('span',text));classList.append(label);return{label,check,text:text.toLocaleLowerCase()};
+ });
+ function updateClasses(){
+  const query=classSearch.value.trim().toLocaleLowerCase();let shown=0;
+  for(const item of options){item.label.hidden=!item.text.includes(query);if(!item.label.hidden)shown++;}
+  classStatus.textContent='已选 '+options.filter(item=>item.check.checked).length+' 个班级'+(shown?'':' · 没有匹配的班级');
+ }
+ classSearch.addEventListener('input',updateClasses);
+ classList.addEventListener('change',()=>{classError.textContent='';updateClasses();});
+ classGroup.append(classStatus,classList,classError);form.append(classGroup);updateClasses();
  const activeLabel=node('label','学籍状态'),active=node('select');active.setAttribute('aria-label','学籍状态');for(const [value,text] of [['true','在读'],['false','停用']]){const option=node('option',text);option.value=value;active.append(option);}active.value=String(student.active);activeLabel.append(active);form.append(activeLabel);
  const reasonLabel=node('label','操作原因'),reason=node('textarea');reason.required=true;reason.maxLength=200;reason.className='directory-reason';reason.placeholder='例如：家长确认增加一个班级';reasonLabel.append(reason);form.append(reasonLabel,node('p','退出某个班只清理该班未处理的未来名单，不影响其他班；历史课次保留原班级快照。新增班级或恢复在读时，按各班课次规则加入未来名单；不会修改余额和历史。','hint'));
  const submit=node('button','保存学生资料');submit.type='submit';form.append(submit);content.append(form);if(!$('device-dialog').open)$('device-dialog').showModal();const command=directoryCommandState(form);
- form.addEventListener('submit',async event=>{event.preventDefault();const classIds=[...classSelect.selectedOptions].map(option=>option.value);if(!classIds.length){classSelect.setCustomValidity('请至少选择一个班级');classSelect.reportValidity();return;}classSelect.setCustomValidity('');const payload=command({class_ids:classIds,name:name.value.trim(),external_ref:external.value.trim(),active:active.value==='true',expected_version:student.version,reason:reason.value.trim(),command_ref:''});submit.disabled=true;try{const result=await api('/v1/admin/students/'+encodeURIComponent(student.id),payload,'PUT');$('device-dialog').close();await adminDirectoryDashboard('students',{kind:'student',result});notify('学生资料已保存；历史签到和余额未改变');}catch(error){if(!directoryConflict(error,'students'))showError(error);}finally{if(submit.isConnected)submit.disabled=false;}});
- classSelect.addEventListener('change',()=>classSelect.setCustomValidity(''));
+ form.addEventListener('submit',async event=>{event.preventDefault();if(submit.disabled)return;
+  const classIds=options.filter(option=>option.check.checked).map(option=>option.check.value);
+  if(!classIds.length){classError.textContent='请至少选择一个班级。';classSearch.focus();return;}
+  classError.textContent='';
+  const payload=command({class_ids:classIds,name:name.value.trim(),external_ref:external.value.trim(),active:active.value==='true',expected_version:student.version,reason:reason.value.trim(),command_ref:''});submit.disabled=true;
+  try{const result=await api('/v1/admin/students/'+encodeURIComponent(student.id),payload,'PUT');$('device-dialog').close();await adminDirectoryDashboard('students',{kind:'student',result});notify('学生资料已保存；历史签到和余额未改变');}
+  catch(error){if(!directoryConflict(error,'students'))showError(error);}finally{if(submit.isConnected)submit.disabled=false;}
+ });
 }
 function openCourseTeachingFee(item,proposal=false){
  const content=directoryDialog((proposal?'申请调整课时费 · ':'调整教师课时费 · ')+item.name);

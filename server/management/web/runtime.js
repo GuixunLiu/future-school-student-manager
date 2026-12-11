@@ -25,7 +25,12 @@ function deviceCommand(kind,deviceId){const key=kind+':'+deviceId;if(!deviceComm
 function node(tag,text,className){const element=document.createElement(tag);if(text!==undefined)element.textContent=text;if(className)element.className=className;return element;}
 function button(text,action,kind=''){const element=node('button',text,kind);element.type='button';element.addEventListener('click',()=>Promise.resolve().then(action).catch(showError));return element;}
 function field(form,title,type='text'){const label=node('label',title),input=node('input');input.type=type;input.required=true;label.append(input);form.append(label);return input;}
-function notify(text){clearTimeout(noticeTimer);$('notice').textContent=text;$('notice').style.display='block';noticeTimer=setTimeout(()=>$('notice').style.display='none',6000);}
+function announceWorkbench(text){$('workbench-status').textContent=text;}
+function notify(text){
+ clearTimeout(noticeTimer);
+ const notice=$('notice');notice.textContent=text;
+ noticeTimer=setTimeout(()=>{notice.textContent='';},6000);
+}
 function showError(error){notify(error.message||'操作未完成，请刷新后核对');}
 function runtimeAuthHeaders(role=workbenchRole,campus=workbenchCampus){
  return token?{Authorization:'Bearer '+token,...(role?{'X-Workbench-Role':role}:{}),
@@ -38,9 +43,17 @@ function login(){
  mountWorkbenchNavigation();
  const panel=node('section',undefined,'panel login'),form=node('form');panel.append(node('h1','登录统一工作台'));
  const account=field(form,'账号'),password=field(form,'密码','password');account.autocomplete='username';password.autocomplete='current-password';
- const submit=node('button','登录');submit.type='submit';form.append(submit);panel.append(form);$('main').replaceChildren(panel);
+ const passwordField=password.closest('label'),passwordRow=node('div',undefined,'login-password-row');
+ const reveal=button('显示密码',()=>{
+  const visible=password.type==='password';password.type=visible?'text':'password';
+  reveal.textContent=visible?'隐藏密码':'显示密码';
+ },'secondary login-password-toggle');
+ reveal.setAttribute('aria-controls','login-password');password.id='login-password';passwordField.classList.add('login-password-label');
+ passwordField.after(passwordRow);passwordRow.append(passwordField,reveal);
+ const submit=node('button','登录'),errorMessage=node('p',undefined,'workbench-form-error');
+ errorMessage.setAttribute('role','alert');submit.type='submit';form.append(errorMessage,submit);panel.append(form);$('main').replaceChildren(panel);
  form.addEventListener('submit',async event=>{
-  event.preventDefault();submit.disabled=true;
+  event.preventDefault();submit.disabled=true;errorMessage.textContent='';
   try{
    const result=await api('/v1/auth/login',{login:account.value.trim(),password:password.value});
    password.value='';token=result.access_token;accountIdentity=await api('/v1/me');
@@ -48,7 +61,10 @@ function login(){
    if(roles.length>1)chooseWorkbenchRole();
    else if(roles.length===1)await activateWorkbenchRole(roles[0]);
    else throw Error('当前账号尚未分配工作台权限');
-  }catch(error){showError(error);}finally{submit.disabled=false;}
+  }catch(error){
+   if(errorMessage.isConnected){errorMessage.textContent=error.message;if(error.status===401)password.focus();}
+   else showError(error);
+  }finally{submit.disabled=false;}
  });
 }
 function availableWorkbenchRoles(){
@@ -118,20 +134,24 @@ function chooseWorkbenchRole(switching=false){
  }
 }
 function openWorkbenchHome(){
- if(['owner','account_admin','campus_admin'].some(hasStaffRole))return dashboard();
- if(hasStaffRole('performance_reviewer'))return feeReviewDashboard();
- if(hasStaffRole('teacher'))return teacherDashboard();
- if(hasStaffRole('admin'))return dashboard();
+ if(hasStaffRole('teacher'))return teacherDashboard(chinaToday());
+ if(['owner','account_admin','campus_admin','performance_reviewer','admin'].some(hasStaffRole))return dashboard();
  throw Error('当前账号尚未分配工作台权限');
 }
 function managementIdentity(){
  const person=identity||accountIdentity;
  if(!person)return;
- const name=[person.profile_display_name||person.display_name,workbenchIdentities[workbenchRole]?.[0],person.campus_name].filter(Boolean).join(' · ');
- const controls=[node('span',name)];
- if(identity)controls.push(button('个人资料',()=>openWorkbenchPage(personalProfilePage),'secondary profile-open'));
- controls.push(button('退出',logout,'secondary'));
- $('identity').replaceChildren(...controls);
+ const name=person.profile_display_name||person.display_name,role=workbenchIdentities[workbenchRole]?.[0];
+ if(!identity){$('identity').replaceChildren(node('span',name),button('退出',logout,'secondary'));return;}
+ const account=node('details',undefined,'workbench-account'),summary=node('summary');
+ summary.setAttribute('aria-label','账号菜单 · '+name);
+ const avatar=node('span',role?.slice(0,1)||name.slice(0,1),'workbench-avatar');
+ avatar.setAttribute('aria-hidden','true');
+ summary.append(avatar,node('span',[name,role].filter(Boolean).join(' · '),'workbench-account-name'));
+ const controls=node('div',undefined,'workbench-account-actions');
+ controls.append(button('个人资料',()=>goWorkbenchSection('profile',{close:()=>{account.open=false;}}),'secondary profile-open'),
+  button('退出',()=>{if(confirmWorkbenchLeave())return logout();},'secondary'));
+ account.append(summary,controls);$('identity').replaceChildren(account);
 }
 
 async function personalProfilePage(){
@@ -312,95 +332,427 @@ function workbenchSections(){
  return sections;
 }
 
-let navigationIdentity=null,closeWorkbenchMenu=null;
-async function openWorkbenchPage(action){
+let navigationIdentity=null,resetWorkbenchDrawer=null,dashboardClock,activeWorkbenchView=null,workbenchRoute=null;
+const workbenchMobile=matchMedia('(max-width: 879px)');
+const workbenchSectionIcons=['▤','▦','✓','◷','▥','⚙'];
+async function openWorkbenchPage(action,entryId){
  const headingBefore=$('main').querySelector('h1');
  await action();
  const heading=$('main').querySelector('h1');
  if(heading&&heading!==headingBefore){
+  activeWorkbenchView=entryId?{id:entryId,title:heading.textContent}:null;
+  updateWorkbenchLocation();
   heading.tabIndex=-1;
   heading.focus();
  }
 }
+function focusWorkbenchContent(){
+ const target=$('main').querySelector('h1')||$('main');
+ target.tabIndex=-1;target.focus();
+}
+function confirmWorkbenchLeave(){
+ if($('main').querySelector('.workbench-form[aria-busy="true"]')){notify('正在保存，请稍候。');return false;}
+ return !$('main').querySelector('[data-workbench-draft="dirty"]')||window.confirm('这份填报有未保存的更改。要离开此页吗？');
+}
+function workbenchRouteState(context,id,index){
+ return {scope:context.scope,id,index};
+}
+async function goWorkbenchSection(id,{close,restore}={}){
+ const context=workbenchRoute,entry=context?.entries.get(id);
+ if(!entry||context.opening||(!restore&&!confirmWorkbenchLeave()))return false;
+ context.opening=true;
+ try{
+  close?.();
+  await openWorkbenchPage(entry.action,id);
+  if(context!==workbenchRoute)return false;
+  if(restore)context.state=restore;
+  else if(context.state.id!==id){
+   context.state=workbenchRouteState(context,id,context.state.index+1);
+   history.pushState({workbench:context.state},'');
+  }
+  updateWorkbenchLocation();
+  return true;
+ }finally{context.opening=false;}
+}
+async function restoreWorkbenchSection(event){
+ const context=workbenchRoute,target=event.state?.workbench;
+ if(!context)return;
+ if(target?.scope!==context.scope){
+  history.replaceState({workbench:context.state},'');return;
+ }
+ const delta=context.state.index-target.index;
+ if(!delta)return;
+ try{
+  if(!context.opening&&confirmWorkbenchLeave()&&await goWorkbenchSection(target.id,{restore:target}))return;
+ }catch(error){showError(error);}
+ if(context===workbenchRoute)history.go(delta);
+}
 function workbenchLink(entry,close){
- const link=button(entry.label,async()=>{close?.();await openWorkbenchPage(entry.action);},'workbench-menu-link');
- const description=node('small',entry.description);
- description.id=(close?'workbench-menu-':'workbench-shortcut-')+entry.id;
- link.setAttribute('aria-label',entry.label);
- link.setAttribute('aria-describedby',description.id);
- link.append(description);
+ const link=button(entry.label,()=>goWorkbenchSection(entry.id,{close}),'workbench-menu-link');
+ link.dataset.workbenchPage=entry.id;
  return link;
 }
 function mountWorkbenchNavigation(){
- const nav=$('workbench-navigation');
+ const nav=$('workbench-navigation'),topbar=$('workbench-topbar'),tabs=$('workbench-tabs');
  if(navigationIdentity===identity)return;
+ resetWorkbenchDrawer?.();resetWorkbenchDrawer=null;
+ activeWorkbenchView=null;
  navigationIdentity=identity;
- closeWorkbenchMenu=null;
- nav.hidden=!identity;
- nav.replaceChildren();
- if(!identity)return;
+ nav.hidden=topbar.hidden=tabs.hidden=!identity;
+ $('workbench-skip').hidden=!identity;
+ document.body.classList.toggle('has-workbench-navigation',Boolean(identity));
+ nav.replaceChildren();topbar.replaceChildren();tabs.replaceChildren();
+ if(!identity){workbenchRoute=null;history.replaceState(null,'');return;}
  const sections=workbenchSections();
- const bar=node('div',undefined,'workbench-nav-bar');
- const home=button('工作台首页',()=>{close();return openWorkbenchPage(openWorkbenchHome);},'workbench-nav-home');
- const toggle=button('功能菜单',()=>{if(panel.hidden)open();else close(true);},'workbench-nav-toggle');
- const panel=node('div',undefined,'workbench-menu');panel.id='workbench-menu';panel.hidden=true;
+ const homeEntry={id:'home',label:'今日工作台',action:openWorkbenchHome};
+ const reminderEntry={id:'reminders',label:'消息提醒',action:workbenchReminders};
+ const routes=new Map([homeEntry,reminderEntry,{id:'profile',label:'个人资料',action:personalProfilePage},
+  ...sections.flatMap(section=>section.entries)].map(entry=>[entry.id,entry]));
+ workbenchRoute={scope:runtimeRequestRef(),entries:routes,opening:false};
+ workbenchRoute.state=workbenchRouteState(workbenchRoute,'home',0);
+ history.replaceState({workbench:workbenchRoute.state},'');
+ const home=workbenchLink(homeEntry,leaveMenu);
+ home.classList.add('workbench-nav-home');
+ const toggle=button('菜单',()=>setDrawer(!drawerOpen),'secondary workbench-drawer-toggle');
+ toggle.prepend(workbenchIcon('☰'));
+ toggle.setAttribute('aria-label','功能菜单');toggle.setAttribute('aria-controls',nav.id);
+ const crumb=node('div',undefined,'workbench-crumb'),pageName=node('b');
+ const separator=node('span','/');separator.setAttribute('aria-hidden','true');
+ const back=button('‹',()=>history.back(),'secondary workbench-page-back');
+ back.id='workbench-page-back';back.hidden=true;back.setAttribute('aria-label','返回上一页');
+ pageName.id='workbench-page-name';crumb.append(node('span','工作空间','workbench-breadcrumb-root'),separator,pageName);topbar.append(toggle,back,crumb);
+ const brand=node('div',undefined,'workbench-sidebar-brand'),brandName=node('div');
+ brandName.append(node('strong','未来学校'),node('small','教务运营工作台'));
+ const close=button('×',()=>setDrawer(false,true),'secondary workbench-drawer-close');
+ close.setAttribute('aria-label','关闭菜单');
+ const logo=node('img',undefined,'workbench-sidebar-logo');logo.src='/future-school-logo.png';logo.alt='';
+ brand.append(logo,brandName,close);
+ const campus=identity.campus_name||(hasStaffRole('teacher')?identity.teacher_campus_name:'')||'全部校区';
+ const panel=node('div',undefined,'workbench-menu');panel.id='workbench-menu';
  const searchLabel=node('label','搜索功能','workbench-menu-search'),search=node('input');
  search.type='search';search.placeholder='例如：'+(hasStaffRole('campus_admin')?'课表、开通码':
   hasStaffRole('performance_reviewer')?'KPI、工资':hasStaffRole('teacher')?'临时调班、剩余课时':'课表、账号');
  search.autocomplete='off';searchLabel.append(search);
  const results=node('div',undefined,'workbench-menu-groups'),empty=node('p','没有匹配的功能，试试其他关键词。','workbench-menu-empty');
  empty.setAttribute('role','status');empty.hidden=true;
- const groupNodes=sections.map(({title,entries})=>{
-  const group=node('section',undefined,'workbench-menu-group'),list=node('ul');
+ const groupNodes=sections.map(({title,entries},index)=>{
+  const group=node('details',undefined,'workbench-menu-group'),list=node('ul'),label=node('summary');
+  label.append(workbenchIcon(workbenchSectionIcons[index]),node('span',title));group.open=index<2;
   const links=entries.map(entry=>{
-   const row=node('li');row.append(workbenchLink(entry,()=>close(true)));list.append(row);
+   const row=node('li');row.append(workbenchLink(entry,leaveMenu));list.append(row);
    return {row,text:[title,entry.label,entry.description,entry.keywords].join(' ').toLocaleLowerCase()};
   });
-  group.append(node('h2',title),list);results.append(group);
-  return {group,links};
+  group.append(label,list);results.append(group);
+  return {group,links,wasOpen:group.open};
  });
+ let drawerOpen=false,searching=false;
  const filter=()=>{
   const terms=search.value.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean);
-  for(const {group,links} of groupNodes){
+  for(const item of groupNodes){
+   const {group,links}=item;
+   if(terms.length&&!searching)item.wasOpen=group.open;
    for(const {row,text} of links)row.hidden=!terms.every(term=>text.includes(term));
    group.hidden=links.every(({row})=>row.hidden);
+   if(terms.length)group.open=!group.hidden;
+   else if(searching)group.open=item.wasOpen;
   }
+  searching=Boolean(terms.length);
   empty.hidden=groupNodes.some(({group})=>!group.hidden);
  };
- function open(){panel.hidden=false;toggle.setAttribute('aria-expanded','true');}
- function close(restoreFocus=false){
-  if(panel.hidden)return;
-  panel.hidden=true;toggle.setAttribute('aria-expanded','false');
-  if(restoreFocus)toggle.focus();
-  search.value='';filter();
+ function setDrawer(open,restoreFocus=false){
+  drawerOpen=workbenchMobile.matches&&open;
+  toggle.setAttribute('aria-expanded',String(drawerOpen));
+  $('workbench-backdrop').hidden=!drawerOpen;
+  nav.classList.toggle('drawer-open',drawerOpen);
+  document.body.classList.toggle('workbench-drawer-open',drawerOpen);
+  for(const id of ['workbench-skip','workbench-header','main','workbench-footer','workbench-tabs'])$(id).inert=drawerOpen;
+  if(restoreFocus&&workbenchMobile.matches)toggle.focus();
+  nav.inert=workbenchMobile.matches&&!drawerOpen;
+  if(drawerOpen)close.focus();
  }
- closeWorkbenchMenu=close;
- toggle.setAttribute('aria-expanded','false');toggle.setAttribute('aria-controls',panel.id);
+ function leaveMenu(){setDrawer(false);search.value='';filter();}
+ resetWorkbenchDrawer=()=>setDrawer(false);
+ $('workbench-backdrop').onclick=()=>setDrawer(false,true);
  search.addEventListener('input',filter);
- nav.onkeydown=event=>{if(event.key==='Escape'&&!panel.hidden){event.preventDefault();close(true);}};
- nav.onfocusout=event=>{if(event.relatedTarget&&!nav.contains(event.relatedTarget))close();};
+ nav.onkeydown=event=>{
+  if(!drawerOpen)return;
+  if(event.key==='Escape'){event.preventDefault();setDrawer(false,true);return;}
+  if(event.key!=='Tab')return;
+  const controls=[...nav.querySelectorAll('button,input,summary')].filter(control=>control.getClientRects().length&&!control.disabled);
+  const first=controls[0],last=controls.at(-1);
+  if(event.shiftKey&&document.activeElement===first){event.preventDefault();last.focus();}
+  else if(!event.shiftKey&&document.activeElement===last){event.preventDefault();first.focus();}
+ };
  const controls=node('div',undefined,'workbench-nav-controls');
- if(availableWorkbenchRoles().length>1)controls.append(button('切换身份',()=>{close();chooseWorkbenchRole(true);},'secondary workbench-nav-switch'));
- controls.append(button('消息提醒',()=>{close();return openWorkbenchPage(workbenchReminders);},'secondary workbench-nav-reminders'));
- controls.append(toggle);bar.append(home,controls);panel.append(searchLabel,results,empty);nav.append(bar,panel);
+ const reminders=workbenchLink(reminderEntry,leaveMenu);reminders.classList.add('secondary');controls.append(reminders);
+ if(availableWorkbenchRoles().length>1)controls.append(button('切换身份',()=>{
+  if(confirmWorkbenchLeave()){setDrawer(false);chooseWorkbenchRole(true);}
+ },'secondary'));
+ home.prepend(workbenchIcon('▦'));
+ panel.append(home,searchLabel,results,empty);nav.append(brand,node('div',campus,'workbench-scope'),panel,controls);
+ const shortcuts={
+  teacher:[['students','学生','♙'],['reports-entry','填报','▤']],
+  performance_reviewer:[['review','审核','✓'],['registration-month','纳新续费','▥']],
+  owner:[['weekly','报表','▥'],['accounts','账号','♙']],
+  account_admin:[['accounts','账号','♙'],['devices','设备','▣']],
+ }[workbenchRole]||[['schedule','课表','▦'],['directory','教务','▤']];
+ for(const [key,label,symbol] of [['home','首页','⌂'],...shortcuts,['reminders','提醒','◷']]){
+  if(!routes.has(key))continue;
+  const link=workbenchLink({...routes.get(key),label},leaveMenu);
+  link.classList.add('workbench-tab');link.prepend(workbenchIcon(symbol));tabs.append(link);
+ }
+ setDrawer(false);updateWorkbenchLocation();
+}
+
+function workbenchIcon(text){
+ const icon=node('span',text,'workbench-icon');icon.setAttribute('aria-hidden','true');return icon;
+}
+
+function workbenchRecordCards(table){
+ if(!table)return;
+ table.classList.add('workbench-record-cards');table.setAttribute('role','table');
+ const headings=[...table.tHead.rows[0].cells];
+ headings.forEach(cell=>{cell.scope='col';cell.setAttribute('role','columnheader');});
+ table.tHead.setAttribute('role','rowgroup');table.tHead.rows[0].setAttribute('role','row');
+ for(const body of table.tBodies){
+  body.setAttribute('role','rowgroup');
+  for(const row of body.rows){
+   row.setAttribute('role','row');
+   for(const [index,cell] of [...row.cells].entries()){
+    cell.setAttribute('role','cell');
+    if(index===0||cell.querySelector('.workbench-record-label')||!headings[index])continue;
+    const label=node('span',headings[index].textContent,'workbench-record-label');
+    label.setAttribute('aria-hidden','true');cell.prepend(label);
+   }
+  }
+ }
+}
+
+function updateWorkbenchLocation(){
+ const title=$('main').querySelector('h1')?.textContent||'';
+ document.title=title?title+' · 未来学校':'未来学校 · 统一工作台';
+ const page=$('workbench-page-name');
+ if(!page)return;
+ page.textContent=title;
+ const nav=$('workbench-navigation');
+ const links=[...nav.querySelectorAll('[data-workbench-page]'),...$('workbench-tabs').querySelectorAll('[data-workbench-page]')];
+ const current=$('main').querySelector('.workbench-overview')?'home':
+  activeWorkbenchView?.title===title?activeWorkbenchView.id:
+   workbenchRoute?.entries.has(workbenchRoute?.state.id)?workbenchRoute.state.id:null;
+ $('workbench-page-back').hidden=!workbenchRoute?.state.index;
+ for(const link of links){
+  const active=link.dataset.workbenchPage===current;
+  if(active){
+   if(!link.hasAttribute('aria-current'))link.closest('details')?.setAttribute('open','');
+   link.setAttribute('aria-current','page');
+  }
+  else link.removeAttribute('aria-current');
+ }
+}
+
+function workbenchMetric(label,unit,open){
+ const card=open?button('',open,'workbench-metric workbench-metric-action'):node('div',undefined,'workbench-metric');
+ const value=node('strong','—'),detail=node('span','加载中…','workbench-metric-detail');
+ const amount=node('span',undefined,'workbench-metric-value');
+ amount.append(value,node('small',unit));card.append(node('span',label),amount,detail);
+ if(open){card.disabled=true;card.setAttribute('aria-haspopup','dialog');}
+ return {card,show(number,description){value.textContent=number??'—';detail.textContent=description;}};
+}
+
+const LOW_HOURS_LIMIT=10;
+
+function workbenchLowHoursStudents(items){
+ const students=new Map();
+ for(const item of items){
+  const id=item.student_id||item.id;
+  if(!id||item.active===false||item.annual_fee_class||item.annual_program_name||item.balance_units==null||
+     lessonHours(item.balance_units)>LOW_HOURS_LIMIT)continue;
+  if(!students.has(id))students.set(id,{name:item.name,units:item.balance_units,classes:new Set()});
+  const student=students.get(id);
+  for(const name of item.class_names||[item.class_name])if(name)student.classes.add(name);
+ }
+ return [...students.values()].sort((a,b)=>a.units-b.units||a.name.localeCompare(b.name,'zh-CN'));
+}
+
+function openWorkbenchLowHours(students){
+ const content=directoryDialog('课时不足学生');
+ content.append(node('p','剩余课时 ≤ '+LOW_HOURS_LIMIT+' 课时 · '+students.length+' 人','workbench-low-hours-summary'));
+ if(students.length){
+  const list=node('ul',undefined,'workbench-low-hours-list');
+  list.tabIndex=0;list.setAttribute('role','list');list.setAttribute('aria-label','课时不足学生名单');
+  for(const student of students){
+   const row=node('li'),name=node('div');name.append(node('strong',student.name));
+   if(student.classes.size)name.append(node('small',[...student.classes].join('、')));
+   row.append(name,node('span',teacherLessonHours(student.units),'workbench-low-hours-balance'));list.append(row);
+  }
+  content.append(list);
+ }else content.append(node('p','当前没有符合条件的学生。','workbench-overview-empty'));
+ $('device-dialog').showModal();
+ const title=$('dialog-title');title.tabIndex=-1;title.focus();
+}
+
+function workbenchLessonStatus(lesson,now){
+ if(lesson.state!=='scheduled')return '已取消';
+ if(now<lesson.starts_at)return '未开始';
+ return now<lesson.ends_at?'上课中':'已结束';
+}
+
+function workbenchLessons(panel,items,inspect,date){
+ clearTimeout(dashboardClock);
+ const tabs=node('div',undefined,'workbench-lesson-tabs'),list=node('div',undefined,'workbench-lesson-list');
+ let selected='全部';
+ const statuses=['全部','上课中','未开始','已结束'];
+ if(items.some(item=>item.state!=='scheduled'))statuses.push('已取消');
+ const controls=statuses.map(status=>button(status,()=>{selected=status;render(true);},'workbench-text-button'));
+ tabs.setAttribute('role','group');tabs.setAttribute('aria-label','按课程状态筛选');tabs.append(...controls);
+ const columns=node('div',undefined,'workbench-lesson-row workbench-lesson-columns');
+ columns.setAttribute('aria-hidden','true');
+ for(const label of ['上课时间','课程 / 班级','任课教师','实到 / 应到','状态',''])columns.append(node('span',label));
+ panel.append(tabs,columns,list);
+ const rows=items.map(item=>{
+  const row=node('article',undefined,'workbench-lesson-row'),title=node('div',undefined,'workbench-lesson-name');
+  const open=button('查看',()=>openWorkbenchPage(()=>inspect(item)),'workbench-text-button workbench-lesson-open');
+  open.setAttribute('aria-label','查看'+item.class_name+'签到');open.dataset.lessonId=item.id;
+  title.append(node('strong',item.class_name),node('small',[item.course_name,item.is_substitute?'临时代课':''].filter(Boolean).join(' · ')));
+  const time=item.flexible_checkin?flexibleCheckinLabel(item):lessonTime(item.starts_at)+' – '+lessonTime(item.ends_at);
+  const teacher=node('span',undefined,'workbench-lesson-teacher');
+  teacher.append(node('span','任课教师 ','workbench-cell-label'),document.createTextNode(item.teacher_names||item.teacher_name||'未安排'));
+  const attendance=node('span',undefined,'workbench-lesson-attendance');
+  attendance.append(node('span','实到 / 应到 ','workbench-cell-label'),node('span',item.arrived_count+' / '+item.expected_count,'workbench-attendance-display'),
+   node('span',`实到 ${item.arrived_count} 人，应到 ${item.expected_count} 人`,'workbench-visually-hidden'));
+  attendance.querySelector('.workbench-cell-label').setAttribute('aria-hidden','true');
+  attendance.querySelector('.workbench-attendance-display').setAttribute('aria-hidden','true');
+  const badge=node('span',undefined,'workbench-lesson-badge');
+  row.append(node('time',time),title,teacher,attendance,badge,open);list.append(row);
+  return {item,row,open,badge};
+ });
+ const empty=node('p',items.length?'没有符合筛选条件的课程。':'这一天没有安排课程。','workbench-overview-empty');
+ list.append(empty);
+ function render(announce=false){
+  clearTimeout(dashboardClock);
+  if(!panel.isConnected)return;
+  const now=Date.now()/1000;
+  for(let i=0;i<controls.length;i++)controls[i].setAttribute('aria-pressed',String(statuses[i]===selected));
+  let visible=0;
+  for(const {item,row,open,badge} of rows){
+   const status=workbenchLessonStatus(item,now),show=selected==='全部'||selected===status;
+   if(!show&&row.contains(document.activeElement))controls[statuses.indexOf(selected)].focus();
+   row.hidden=!show;if(show)visible++;
+   const current=status==='上课中';
+   if(current)row.setAttribute('aria-current','time');else row.removeAttribute('aria-current');
+   open.classList.toggle('workbench-lesson-active',current);
+   if(badge.dataset.status!==status){badge.dataset.status=status;badge.textContent=status;}
+  }
+  empty.hidden=visible>0;columns.hidden=!visible;
+  if(announce)announceWorkbench(selected+'，显示 '+visible+' 节课程');
+  if(date!==chinaToday())return;
+  const boundaries=items.filter(item=>item.state==='scheduled').flatMap(item=>[item.starts_at,item.ends_at]).filter(at=>at>now);
+  if(boundaries.length)dashboardClock=setTimeout(render,Math.min(2147483647,Math.ceil((Math.min(...boundaries)-now)*1000)));
+ }
+ render();
+}
+
+function workbenchOverview({date=chinaToday(),loadLessons,inspect,dateControls,shortcuts,balanceEndpoint,sidePanel}){
+ const entries=new Map(workbenchSections().flatMap(section=>section.entries).map(entry=>[entry.id,entry]));
+ const session=identity,today=date===chinaToday();
+ const page=node('div',undefined,'workbench-overview'),header=node('div',undefined,'workbench-overview-heading'),copy=node('div');
+ copy.append(node('h1',today?'今日工作台':'工作台'),node('p',teacherDisplayDate.format(new Date(date+'T12:00:00+08:00'))));
+ header.append(copy);page.append(header);
+ const enrollment=entries.get('enrollment');
+ if(enrollment)header.append(button('＋ 招新登记',()=>openWorkbenchPage(enrollment.action)));
+ if(dateControls)header.append(dateControls);
+ const metrics=node('div',undefined,'workbench-metrics'),courses=workbenchMetric(today?'今日课程':'当日课程','节');
+ const expected=workbenchMetric('应到学生','人次'),pending=workbenchMetric('待处理事项','项');
+ let lowHoursStudents=[];
+ const low=workbenchMetric('课时不足','人',()=>openWorkbenchLowHours(lowHoursStudents));
+ pending.card.classList.add('workbench-metric-pending');
+ if(loadLessons)metrics.append(courses.card,expected.card);
+ metrics.append(pending.card);if(balanceEndpoint)metrics.append(low.card);
+ page.append(metrics);
+ const layout=node('div',undefined,'workbench-overview-grid'),side=node('div',undefined,'workbench-overview-side');
+ const lessons=node('section',undefined,'workbench-overview-panel'),lessonHead=node('div',undefined,'workbench-panel-heading');
+ lessonHead.append(node('h2',today?'今日课程':'当日课程'));
+ if(entries.has('schedule'))lessonHead.append(button('查看完整课表 →',()=>openWorkbenchPage(()=>{
+  adminScheduleView='daily';return adminScheduleDashboard(date);
+ }),'workbench-text-button'));
+ lessons.append(lessonHead);
+ const reminders=node('section',undefined,'workbench-overview-panel'),reminderHead=node('div',undefined,'workbench-panel-heading');
+ reminderHead.append(node('h2','需要你处理'),button('消息提醒 →',()=>openWorkbenchPage(workbenchReminders),'workbench-text-button'));
+ const reminderBody=node('div');reminders.append(reminderHead,reminderBody);side.append(reminders);
+ const quick=node('section',undefined,'workbench-overview-panel workbench-overview-quick'),links=node('div');
+ quick.append(node('h2','常用操作'),links);
+ for(const id of shortcuts){const entry=entries.get(id);if(entry)links.append(workbenchLink(entry));}
+ if(links.childElementCount)side.append(quick);
+ if(sidePanel)side.append(sidePanel);
+ if(loadLessons)layout.append(lessons);else layout.classList.add('workbench-overview-no-lessons');
+ layout.append(side);page.append(layout);$('main').replaceChildren(page);
+ const active=()=>page.isConnected&&identity===session;
+ const status=text=>{const message=node('p',text,'workbench-overview-empty');message.setAttribute('role','status');return message;};
+ if(loadLessons){
+  const loading=status('正在加载课程…');lessons.append(loading);
+  Promise.resolve().then(loadLessons).then(items=>{
+   if(!active())return;
+   const scheduled=items.filter(item=>item.state==='scheduled');
+   courses.show(scheduled.length,items.length===scheduled.length?'已安排':(items.length-scheduled.length)+' 节已取消');
+   expected.show(scheduled.reduce((sum,item)=>sum+item.expected_count,0),'按课次汇总');
+   loading.remove();workbenchLessons(lessons,items,inspect,date);
+  }).catch(()=>{
+   if(active()){loading.textContent='暂时无法读取课程。';courses.show(null,'暂不可用');expected.show(null,'暂不可用');}
+  });
+ }
+ reminderBody.append(status('正在加载待办…'));
+ Promise.allSettled(reminderSources(chinaToday()).map(async source=>source.read(await api(source.endpoint)))).then(results=>{
+  if(!active())return;
+  const available=results.flatMap(result=>result.status==='fulfilled'?result.value:[]),partial=results.some(result=>result.status==='rejected');
+  pending.show(partial&&!available.length?null:available.length,partial?'部分提醒暂不可用':'按提醒类别统计');
+  reminderBody.replaceChildren();
+  for(const item of available.slice(0,3)){
+   const row=node('div',undefined,'workbench-todo'),copy=node('div');
+   const open=button('查看 →',()=>openWorkbenchPage(item.open),'workbench-text-button');open.setAttribute('aria-label','查看'+item.title);
+   copy.append(node('strong',item.title),node('p',item.detail));row.append(workbenchIcon('◷'),copy,open);reminderBody.append(row);
+  }
+  if(!available.length)reminderBody.append(status(partial?'暂时无法读取待办。':'当前没有需要处理的事项。'));
+ });
+ if(balanceEndpoint){
+  api(balanceEndpoint).then(({items})=>{
+   if(!active())return;
+   lowHoursStudents=workbenchLowHoursStudents(items);
+   low.show(lowHoursStudents.length,'剩余课时 ≤ '+LOW_HOURS_LIMIT+' 课时 · 查看名单 →');
+   low.card.disabled=false;
+  }).catch(()=>{if(active())low.show(null,'暂时无法读取课时余额');});
+ }
 }
 
 async function dashboard(){
  managementIdentity();mountWorkbenchNavigation();
- const owner=hasStaffRole('owner'),campus=hasStaffRole('campus_admin');
- const heading=node('h1',owner?'老板工作台':'管理工作台');
- const entries=workbenchSections().flatMap(section=>section.entries);
- const shortcuts=owner?['attendance','payroll','accounts']:campus?['schedule','directory','enrollment','devices']:['accounts','directory','schedule'];
- const quick=node('section',undefined,'workbench-quick');
- const title=node('h2','常用任务'),list=node('ul');
- for(const id of shortcuts){
-  const entry=entries.find(item=>item.id===id);
-  if(entry){const row=node('li');row.append(workbenchLink(entry));list.append(row);}
- }
- quick.append(title,list);$('main').replaceChildren(heading,quick);
+ const date=chinaToday(),owner=hasStaffRole('owner'),campus=hasStaffRole('campus_admin'),reviewer=hasStaffRole('performance_reviewer');
+ workbenchOverview({date,
+  loadLessons:reviewer?null:async()=> (await api('/v1/admin/lessons?date='+encodeURIComponent(date))).items,
+  inspect:item=>openCancelledLesson(item,true),balanceEndpoint:reviewer?null:'/v1/admin/students',
+  shortcuts:reviewer?['review','registration-month','kpi']:owner?['attendance','payroll','accounts']:
+   campus?['directory','renewal','schedule']:['accounts','directory','schedule'],
+ });
 }
 
-document.addEventListener('pointerdown',event=>{if(!$('workbench-navigation').contains(event.target))closeWorkbenchMenu?.();});
+workbenchMobile.addEventListener('change',()=>resetWorkbenchDrawer?.());
+window.addEventListener('popstate',restoreWorkbenchSection);
+window.addEventListener('beforeunload',event=>{
+ if($('main').querySelector('[data-workbench-draft="dirty"]')){event.preventDefault();event.returnValue=true;}
+});
+$('workbench-skip').addEventListener('click',event=>{event.preventDefault();focusWorkbenchContent();});
+new MutationObserver(updateWorkbenchLocation).observe($('main'),{childList:true});
+document.addEventListener('pointerdown',event=>{
+ const account=$('identity').querySelector('.workbench-account[open]');
+ if(account&&!account.contains(event.target))account.open=false;
+});
+document.addEventListener('keydown',event=>{
+ if(event.key!=='Escape')return;
+ const account=$('identity').querySelector('.workbench-account[open]');
+ if(account?.contains(document.activeElement)){event.preventDefault();account.open=false;account.querySelector('summary').focus();}
+});
 $('close-dialog').addEventListener('click',()=>$('device-dialog').close());
+$('close-sheet').addEventListener('click',()=>$('close-dialog').click());
+new MutationObserver(()=>{$('close-sheet').disabled=$('close-dialog').disabled;})
+ .observe($('close-dialog'),{attributes:true,attributeFilter:['disabled']});
 $('device-dialog').addEventListener('close',()=>FaceEngine.stop());
 login();

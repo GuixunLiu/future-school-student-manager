@@ -186,8 +186,8 @@ function openScheduleReschedule(item){
   try{const result=await api('/v1/admin/lessons/'+encodeURIComponent(item.id),payload,'PUT');$('device-dialog').close();await adminScheduleDashboard(scheduleDateKey(result.starts_at),{kind:'reschedule',result});notify('课次时间已调整；名单和课时账本未改变');}catch(error){if(!scheduleConflict(error,scheduleDateKey(item.starts_at)))showError(error);}finally{if(submit.isConnected)submit.disabled=false;}});
  for(const input of [start,end])input.addEventListener('input',()=>input.setCustomValidity(''));
 }
-async function openCancelledLesson(item){
- const readOnly=hasStaffRole('owner')||item.flexible_checkin,data=await api('/v1/admin/lessons/'+encodeURIComponent(item.id)),lesson=data.lesson;
+async function openCancelledLesson(item,readOnly=hasStaffRole('owner')||item.flexible_checkin){
+ const data=await api('/v1/admin/lessons/'+encodeURIComponent(item.id)),lesson=data.lesson;
  if(!readOnly&&lesson.state!=='cancelled')throw Error('课次状态已变化，请刷新后重新核对');
  const content=directoryDialog((readOnly?'签到记录 · ':'取消课次签到处理 · ')+lesson.class_name);
  content.append(node('p',(item.flexible_checkin?flexibleCheckinLabel(lesson):monthlyTime(lesson.starts_at))+' · '+(lesson.course_name||'未设置课程'),'hint'));

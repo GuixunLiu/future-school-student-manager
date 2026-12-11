@@ -44,8 +44,9 @@ async function verify(browser,scale){
   await page.getByLabel('账号',{exact:true}).fill('fiction');await page.getByLabel('密码',{exact:true}).fill('fixture');
   await page.getByRole('button',{name:'登录',exact:true}).click();
   await page.getByRole('button',{name:'功能菜单',exact:true}).click();
+  await page.getByRole('searchbox',{name:'搜索功能'}).fill('续费登记');
   await page.locator('#workbench-menu').getByRole('button',{name:'续费登记',exact:true}).click();
-  await page.locator('.renewal-balance').filter({hasText:/^35 课时/}).waitFor();
+  await page.locator('.renewal-balance').filter({hasText:'35 课时'}).waitFor();
   assert.equal(await page.locator('[data-action=renew][data-student-id=pending]').isDisabled(),true);
   await page.locator('[data-action=renew][data-student-id=s]').click();
   await page.getByLabel('续费课时',{exact:true}).fill('10');
@@ -54,7 +55,7 @@ async function verify(browser,scale){
   await page.getByLabel('业务来源编号',{exact:true}).fill('fiction-renew');
   await page.getByRole('checkbox').check();
   await page.getByRole('button',{name:'确认续费并入账',exact:true}).click();
-  await page.locator('.renewal-balance').filter({hasText:/^45 课时/}).waitFor();
+  await page.locator('.renewal-balance').filter({hasText:'45 课时'}).waitFor();
   assert.equal(writes[0].units_added,10*scale);
   assert.equal(writes[0].amount_cents,20000);
   assert.equal(writes[0].followup_teacher_id,'t');

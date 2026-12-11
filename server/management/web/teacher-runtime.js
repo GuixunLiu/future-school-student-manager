@@ -1,6 +1,5 @@
 'use strict';
 let teacherDay='',teacherLessons=[],currentLesson=null,teacherDashboardRequest=0;
-let teacherCourseHighlightTimer;
 const chinaDateFormat=new Intl.DateTimeFormat('en-US',{timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit',day:'2-digit'});
 const lessonTimeFormat=new Intl.DateTimeFormat('zh-CN',{timeZone:'Asia/Shanghai',hour:'2-digit',minute:'2-digit',hour12:false});
 function chinaDateKey(date){
@@ -50,25 +49,6 @@ function teacherWeekStrip(selected){
  return week;
 }
 
-function teacherQuickLinks(){
- const section=node('section',undefined,'panel teacher-quick-panel');
- section.append(node('h2','常用入口'));
- const shortcuts=node('div',undefined,'teacher-quick-links');
- const actions=[
-  ['我的课表','calendar',()=>{$('teacher-date-options').open=true;$('teacher-date-input').focus();}],
-  ['我的学生','students',teacherStudentsDashboard],
-  ['工作提交','reports',workbenchDashboard],
-  ['我的课时费','fees',()=>teachingFeesDashboard(false)],
- ];
- for(const [label,icon,action] of actions){
-  const link=button('',()=>openWorkbenchPage(action),'teacher-quick-link');
-  const mark=node('span',undefined,'teacher-quick-mark teacher-mark-'+icon);
-  mark.setAttribute('aria-hidden','true');
-  link.append(mark,node('span',label));shortcuts.append(link);
- }
- section.append(shortcuts);return section;
-}
-
 function teacherFilingPreview(){
  const panel=workSection('工作填报');
  panel.classList.add('teacher-filing-preview');
@@ -93,83 +73,31 @@ function teacherFilingPreview(){
  return panel;
 }
 
-function watchTeacherCourseHighlights(day,rows,courses){
- clearTimeout(teacherCourseHighlightTimer);
- const endOfDay=Date.parse(day+'T00:00:00+08:00')+86400000;
- function refresh(){
-  if(!rows.isConnected)return;
-  const now=Date.now(),isToday=day===chinaDateKey(new Date(now));
-  let next=Infinity;
-  for(const {row,open,start,end} of courses){
-   const current=isToday&&start<=now&&now<end;
-   open.classList.toggle('secondary',!current);
-   if(current)row.setAttribute('aria-current','time');
-   else row.removeAttribute('aria-current');
-   if(isToday&&end>now)next=Math.min(next,now<start?start:end,endOfDay);
-  }
-  if(Number.isFinite(next))teacherCourseHighlightTimer=setTimeout(refresh,next-now);
- }
- refresh();
-}
-
 async function teacherDashboard(day=teacherDay||chinaToday()){
- const request=++teacherDashboardRequest,origin=$('main').firstElementChild;
+ const request=++teacherDashboardRequest,session=identity,origin=$('main').firstElementChild;
  const data=await api('/v1/teacher/lessons?date='+encodeURIComponent(day));
- if(request!==teacherDashboardRequest||$('main').firstElementChild!==origin)return;
+ if(session!==identity||request!==teacherDashboardRequest||$('main').firstElementChild!==origin)return;
  teacherDay=data.date;teacherLessons=data.items;currentLesson=null;teacherIdentity();
- const heading=node('div',undefined,'runtime-summary teacher-heading teacher-flat-hero');
- const copy=node('div'),dateLabel=teacherDisplayDate.format(new Date(teacherDay+'T12:00:00+08:00'));
- copy.append(node('p',[identity.teacher_campus_name||identity.campus_name,dateLabel].filter(Boolean).join(' · ')),
-  node('h1','教师工作台'));
- heading.append(copy,teacherWeekStrip(teacherDay));
-
- const filter=node('details',undefined,'teacher-filter teacher-date-filter');
- filter.id='teacher-date-options';
- filter.append(node('summary','选择日期或刷新'));
+ const controls=node('div',undefined,'workbench-overview-date'),filter=node('details');
+ filter.id='teacher-date-options';filter.append(node('summary','选择日期或刷新'));
  const form=node('form',undefined,'classroom-date'),label=node('label','课堂日期'),date=node('input');
  date.id='teacher-date-input';date.type='date';date.required=true;date.value=teacherDay;
  label.append(date);
  const submit=node('button','查看课堂','secondary');submit.type='submit';
  form.append(label,submit);
- const isToday=teacherDay===chinaToday();
- if(!isToday)form.append(button('回到今天',()=>teacherDashboard(chinaToday()),'secondary'));
+ if(teacherDay!==chinaToday())form.append(button('回到今天',()=>teacherDashboard(chinaToday()),'secondary'));
  form.append(button('刷新',()=>teacherDashboard(teacherDay),'secondary'));
- filter.append(form);
+ filter.append(form);controls.append(teacherWeekStrip(teacherDay),filter);
  form.addEventListener('submit',async event=>{
   event.preventDefault();submit.disabled=true;
   try{await teacherDashboard(date.value);}catch(error){showError(error);}finally{submit.disabled=false;}
  });
-
- const listHeading=node('div',undefined,'teacher-section-heading');
- listHeading.append(node('h2',isToday?'今日课堂':'当日课堂'),node('span',teacherLessons.length+' 节课'));
- const list=node('section',undefined,'panel teacher-course-list teacher-flat-lessons');
- list.setAttribute('aria-label','课堂列表');list.append(listHeading,filter);
- const rows=node('div',undefined,'teacher-course-rows'),timedCourses=[];list.append(rows);
- if(!teacherLessons.length)rows.append(node('div',isToday?'今天没有安排课堂':'这一天没有你的课堂','empty'));
- for(const lesson of teacherLessons){
-  const row=node('article',undefined,'teacher-course-row');
-  const schedule=node('div',undefined,'teacher-course-time');
-  if(lesson.flexible_checkin)schedule.append(node('strong','全天签到'),node('span',flexibleCheckinDates(lesson)));
-  else schedule.append(node('strong',lessonTime(lesson.starts_at)),node('span',lessonTime(lesson.ends_at)+' 结束'));
-  if(lesson.state!=='scheduled')schedule.append(node('span','已取消','badge lesson-cancelled'));
-  else if(lesson.is_substitute)schedule.append(node('span','临时代课','badge'));
-  const name=node('div',undefined,'teacher-course-name');
-  name.append(node('h3',lesson.class_name));
-  name.append(node('p',[lesson.course_name,'应到 '+lesson.expected_count+' 人'].filter(Boolean).join(' · ')));
-  name.append(node('p','已到 '+lesson.arrived_count+' · 请假 '+lesson.leave_count+' · 未签到 '+lesson.missing_count,'teacher-course-counts'));
-  const open=button('查看签到',()=>openWorkbenchPage(()=>teacherLesson(lesson.id)),'secondary');
-  open.dataset.lessonId=lesson.id;
-  open.setAttribute('aria-label','查看'+lesson.class_name+'签到');
-  row.append(schedule,name,open);
-  rows.append(row);
-  if(lesson.state==='scheduled'&&!lesson.flexible_checkin){
-   timedCourses.push({row,open,start:lesson.starts_at*1000,end:lesson.ends_at*1000});
-  }
- }
- const workspace=node('div',undefined,'teacher-flat-workspace'),left=node('div',undefined,'teacher-flat-stack');
- left.append(list,teacherFilingPreview());workspace.append(left,teacherQuickLinks());
- $('main').replaceChildren(heading,workspace);
- watchTeacherCourseHighlights(teacherDay,rows,timedCourses);
+ const name=identity.profile_display_name||identity.display_name;
+ workbenchOverview({date:teacherDay,dateControls:controls,sidePanel:teacherFilingPreview(),
+  loadLessons:()=>data.items.map(lesson=>({...lesson,teacher_name:lesson.teacher_name||name})),
+  inspect:lesson=>teacherLesson(lesson.id),balanceEndpoint:'/v1/teacher/students',
+  shortcuts:['students','reports-entry','my-fees'],
+ });
 }
 async function teacherLesson(lessonId,originPanel=null){
  const data=await api('/v1/teacher/lessons/'+encodeURIComponent(lessonId));
@@ -189,7 +117,16 @@ async function teacherLesson(lessonId,originPanel=null){
  copy.append(button('返回课堂列表',()=>openWorkbenchPage(()=>teacherDashboard(teacherDay)),'teacher-hero-back'),
   node('h1',title),meta);
  const actions=node('div',undefined,'toolbar teacher-actions');
- actions.append(button('刷新名单',()=>teacherLesson(lessonId),'secondary'));
+ const refresh=button('刷新名单',async()=>{
+  if(refresh.getAttribute('aria-busy')==='true')return;
+  refresh.setAttribute('aria-busy','true');
+  try{
+   if(await teacherLesson(lessonId,panel)){
+    $('main').querySelector('.teacher-refresh-roster')?.focus();announceWorkbench('签到名单已更新');
+   }
+  }finally{refresh.removeAttribute('aria-busy');}
+ },'secondary teacher-refresh-roster');
+ actions.append(refresh);
  heading.append(copy,actions);
  const table=node('table'),head=node('thead'),headRow=node('tr');table.setAttribute('aria-label','学生签到名单');for(const label of ['学生','签到状态',lesson.annual_fee_class?'本次扣课':'剩余课时','操作']){const cell=node('th',label);cell.scope='col';headRow.append(cell);}head.append(headRow);const body=node('tbody');
  const entries=[];
@@ -219,6 +156,10 @@ async function teacherLesson(lessonId,originPanel=null){
      }
     }
     buttons.append(face);
+    if(face.disabled){
+     const reason=node('small',face.title,'teacher-checkin-reason');reason.id='checkin-reason-'+student.student_id;
+     face.setAttribute('aria-describedby',reason.id);face.removeAttribute('title');buttons.append(reason);
+    }
    }
    const leave=button('请假',()=>openTeacherLeave(student),'secondary');
    leave.dataset.action='leave';leave.dataset.studentId=student.student_id;buttons.append(leave);
@@ -272,6 +213,7 @@ async function teacherLesson(lessonId,originPanel=null){
  const counts=countCards(attendanceCounts(data.students));
  counts.classList.add('teacher-lesson-totals');
  $('main').replaceChildren(heading,counts,panel);
+ return true;
 }
 function temporaryTransferPath(lesson,student){
  return '/v1/teacher/lessons/'+encodeURIComponent(lesson.id)+'/students/'+encodeURIComponent(student.student_id);

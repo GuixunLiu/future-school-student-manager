@@ -10,10 +10,21 @@ async function scenario(browser,role){
  const organizationWide=role==='owner'||role==='account_admin';
  const identity={display_name:'虚构操作员',roles,campus_id:organizationWide?null:'north',campus_name:organizationWide?null:'虚构北校区',teacher_campus_name:'虚构南校区',web_hour_unit_scale:100,web_face_enabled:false};
  const campus=[{id:'north',name:'虚构北校区'},{id:'south',name:'虚构南校区'}];
+ const student={student_id:'s',name:'虚构学生',class_id:'c',class_name:'虚构班',balance_units:1000};
+ const teacherRoster=[student,{...student,class_id:'c2',class_name:'虚构另一班'},
+  {...student,student_id:'low',name:'虚构低余额学生',balance_units:450},
+  {...student,student_id:'over',name:'虚构超出门槛学生',balance_units:1001},
+  {...student,student_id:'unknown',name:'虚构待核对学生',balance_units:null}];
+ const now=Math.floor(Date.now()/1000);
+ const campusLessons=[
+  {id:'ongoing',class_name:'虚构在上课班',course_name:'虚构编程课',teacher_names:'虚构任课教师',state:'scheduled',starts_at:now-1800,ends_at:now+1800,expected_count:8,arrived_count:7},
+  {id:'later',class_name:'虚构稍后开课班',course_name:'虚构数学课',teacher_names:'虚构任课教师',state:'scheduled',starts_at:now+3600,ends_at:now+5400,expected_count:4,arrived_count:0},
+ ];
  const snapshot={start:'2026-10-01',end:'2026-10-31',total_cents:900,items:[{display_name:'虚构教师',total_cents:900,lessons:[{starts_at:1791000000,class_name:'虚构班',duration_minutes:90,arrived_count:3,rate_cents:300,total_cents:900}]}]};
  page.on('pageerror',error=>errors.push(error.message));
  await page.route(origin+'/**',async route=>{
   const request=route.request(),name=new URL(request.url()).pathname;requests.push(name);
+  if(name==='/v1/workbench/forms'&&request.method()==='PUT')return route.fulfill({status:409,json:{error:{message:'虚构保存冲突，请保留输入并重试。'}}});
   if(['POST','PUT'].includes(request.method())&&name!=='/v1/auth/login'){
    const body=request.postDataJSON();writes.push({path:name,body});
    if(name==='/v1/owner/students/s/balance')units=body.units;
@@ -35,6 +46,8 @@ async function scenario(browser,role){
    '/v1/admin/students':{items:[{id:'s',name:'虚构学生',external_ref:'fiction-student',active:true,class_ids:['c'],class_names:['虚构班'],balance_units:units,balance_revision:1}]},
    '/v1/admin/classes':{items:[{id:'c',name:'虚构班',course_id:'co',campus_id:'north',course_name:'虚构课程',course_active:true}]},
    '/v1/admin/teachers':{items:[]},
+   '/v1/admin/lessons':{items:campusLessons,server_time:now},
+   '/v1/admin/lessons/ongoing':{lesson:campusLessons[0],students:[]},
    '/v1/admin/courses':{items:[{id:'co',name:'虚构课程',content:'虚构内容',active:true,unit_price_cents:2000,class_count:1}]},
    '/v1/admin/devices':{items:[]},
    '/v1/admin/campuses':{items:campus},
@@ -45,10 +58,17 @@ async function scenario(browser,role){
    '/v1/owner/staff-access':{items:[{id:'t',login:'fiction-teacher',display_name:'虚构教师',role:staffRole}]},
    '/v1/admin/reports/monthly':{month:'2026-11',month_start:'2026-11-01',month_end:'2026-11-30',generated_at:1,final_period:false,enrollments:[],renewals:[],overall:{new_students:0,renewal_students:0,renewal_events:0,renewal_units:0,renewal_amount_cents:0}},
    '/v1/admin/report-runs':{items:[]},
+   '/v1/workbench':{tasks:[],progress:[],records:role==='teacher'?[{id:'training',kind:'training',title:'示例培训材料',period_key:'2026-11-09',author:'虚构操作员',campus_name:'虚构南校区',status:'draft'}]:[]},
+   '/v1/workbench/forms':{kind:'training',period:'2026-11-09',editable:true,status:'draft',deadline:null,teacher_options:[],rows:[{}],
+    form:{title:'培训记录',fields:[{key:'progress',label:'培训内容',type:'text'}],repeated:true,pictures:false}},
+   '/v1/admin/class-requests':{items:[]},
+   '/v1/admin/cross-campus-requests':{items:[]},
+   '/v1/admin/teacher-account-requests':{items:[]},
+   '/v1/teacher/class-requests':{items:[]},
    '/v1/fee-reviews':{campuses:campus,items:[{id:'review',campus_name:'虚构北校区',period:'month',period_start:'2026-10-01',status:reviewStatus,version:1,reason:'虚构月度审核'}]},
    '/v1/fee-reviews/review':{version:1,snapshot},
    '/v1/teacher/lessons':{date:'2026-11-16',items:[]},
-   '/v1/teacher/students':{items:[{student_id:'s',name:'虚构学生',class_id:'c',class_name:'虚构班',balance_units:3500}]},
+   '/v1/teacher/students':{items:role==='teacher'?teacherRoster:[student]},
    '/v1/teacher/students/s/class-options':{student:{name:'虚构学生',version:2,balance_units:3500},deductions:[],
     classes:[{id:'advanced',name:'虚构进阶班',course_name:'虚构课程'}]},
    '/v1/payroll':payrollReleased?{month:'2026-10',months:['2026-10'],total_cents:1100,items:[
@@ -67,15 +87,114 @@ async function scenario(browser,role){
  try{
   const openFeature=async name=>{
    await page.getByRole('button',{name:'功能菜单',exact:true}).click();
+   await page.getByRole('searchbox',{name:'搜索功能'}).fill(name);
    await page.locator('#workbench-menu').getByRole('button',{name,exact:true}).click();
   };
   await page.goto(origin+'/runtime');
   await page.getByLabel('账号',{exact:true}).fill('fiction');await page.getByLabel('密码',{exact:true}).fill('fixture');
   await page.getByRole('button',{name:'登录',exact:true}).click();
   if(role==='dual')await page.getByRole('button',{name:'校区管理员',exact:true}).click();
+  if(role==='campus'){
+   const menu=page.getByRole('button',{name:'功能菜单',exact:true});
+   const agenda=page.locator('.workbench-lesson-list');
+   await agenda.getByRole('button',{name:'查看虚构在上课班签到'}).waitFor();
+   assert.equal(await agenda.locator('[aria-current="time"]').count(),1);
+   await page.getByRole('button',{name:'未开始',exact:true}).click();
+   assert.equal(await agenda.locator('article:visible').count(),1);
+   assert.match(await agenda.textContent(),/虚构稍后开课班/);
+   await page.getByRole('button',{name:'全部',exact:true}).click();
+   assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth),390);
+   await menu.click();
+   await page.getByRole('button',{name:'关闭菜单'}).waitFor();
+   await page.keyboard.press('Escape');
+   assert.equal(await menu.getAttribute('aria-expanded'),'false');
+   assert.equal(await menu.evaluate(button=>document.activeElement===button),true);
+   if(process.env.WORKBENCH_SCREENSHOTS){
+    await page.locator('.workbench-crumb').click();
+    await page.screenshot({path:path.join(process.env.WORKBENCH_SCREENSHOTS,'mobile.png'),fullPage:true});
+   }
+   await page.setViewportSize({width:1440,height:900});
+   await page.locator('#workbench-menu').getByRole('button',{name:'今日工作台'}).waitFor();
+   assert.equal(await menu.count(),0);
+   assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth),1440);
+   const skip=page.getByRole('link',{name:'跳到主要内容'});
+   await skip.focus();await page.keyboard.press('Enter');
+   assert.equal(await page.evaluate(()=>document.activeElement.tagName),'H1');
+   assert.match(await agenda.ariaSnapshot(),/实到 7 人，应到 8 人/);
+   if(process.env.WORKBENCH_SCREENSHOTS){
+    await page.locator('.workbench-crumb').click();
+    await page.screenshot({path:path.join(process.env.WORKBENCH_SCREENSHOTS,'desktop.png'),fullPage:true});
+   }
+   await page.getByRole('button',{name:/课时不足.*查看名单/}).click();
+   await page.getByRole('dialog',{name:'课时不足学生'}).getByText('当前没有符合条件的学生。').waitFor();
+   await page.getByRole('button',{name:'关闭',exact:true}).click();
+   await agenda.getByRole('button',{name:'查看虚构在上课班签到'}).click();
+   await page.getByRole('heading',{name:'签到记录 · 虚构在上课班'}).waitFor();
+   await page.getByRole('button',{name:'关闭',exact:true}).click();
+   await page.setViewportSize({width:390,height:844});
+   const tabs=page.getByRole('navigation',{name:'常用页面'});
+   await tabs.getByRole('button',{name:'教务',exact:true}).click();
+   await page.getByRole('heading',{name:'学生、课程与班级管理'}).waitFor();
+   assert.equal(await tabs.getByRole('button',{name:'教务',exact:true}).getAttribute('aria-current'),'page');
+   assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth),390);
+   if(process.env.WORKBENCH_SCREENSHOTS)await page.screenshot({path:path.join(process.env.WORKBENCH_SCREENSHOTS,'records-mobile.png')});
+   await page.getByRole('button',{name:'编辑 / 多班 / 退班',exact:true}).click();
+   const picker=page.getByRole('dialog');
+   const classSearch=picker.getByRole('searchbox',{name:'搜索班级'});
+   await classSearch.fill('无匹配');
+   await picker.getByText('已选 1 个班级 · 没有匹配的班级',{exact:true}).waitFor();
+   await classSearch.clear();
+   assert.equal(await picker.getByRole('checkbox',{name:'虚构班 · 虚构课程'}).isChecked(),true);
+   if(process.env.WORKBENCH_SCREENSHOTS)await page.screenshot({path:path.join(process.env.WORKBENCH_SCREENSHOTS,'class-picker-mobile.png')});
+   await picker.getByRole('button',{name:'关闭弹窗',exact:true}).click();
+   if(process.env.WORKBENCH_SCREENSHOTS){
+    await page.setViewportSize({width:1440,height:900});
+    await page.screenshot({path:path.join(process.env.WORKBENCH_SCREENSHOTS,'records-desktop.png')});
+    await page.setViewportSize({width:390,height:844});
+   }
+   await page.getByRole('button',{name:'返回上一页'}).click();
+   await page.getByRole('heading',{name:'今日工作台'}).waitFor();
+   await page.goForward();
+   await page.getByRole('heading',{name:'学生、课程与班级管理'}).waitFor();
+   await tabs.getByRole('button',{name:'首页',exact:true}).click();
+   await page.getByRole('heading',{name:'今日工作台'}).waitFor();
+   assert.deepEqual(writes,[]);
+  }
   if(role==='teacher'){
+   const lowHours=page.getByRole('button',{name:/课时不足.*查看名单/});
+   await lowHours.focus();await page.keyboard.press('Enter');
+   const lowDialog=page.getByRole('dialog',{name:'课时不足学生'});
+   await lowDialog.getByText('剩余课时 ≤ 10 课时 · 2 人',{exact:true}).waitFor();
+   const entries=lowDialog.getByRole('listitem');
+   assert.equal(await entries.count(),2);
+   assert.match(await entries.nth(0).textContent(),/虚构低余额学生.*4\.5 课时/);
+   assert.match(await entries.nth(1).textContent(),/虚构学生.*虚构班、虚构另一班.*10 课时/);
+   assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth),390);
+   if(process.env.WORKBENCH_SCREENSHOTS)await page.screenshot({path:path.join(process.env.WORKBENCH_SCREENSHOTS,'low-hours-mobile.png')});
+   await page.keyboard.press('Escape');
+   await lowDialog.waitFor({state:'hidden'});
+   assert.equal(await lowHours.evaluate(button=>document.activeElement===button),true);
+   assert.deepEqual(writes,[]);
+   const tabs=page.getByRole('navigation',{name:'常用页面'});
+   await tabs.getByRole('button',{name:'填报',exact:true}).click();
+   const materials=page.locator('.workbench-record-cards').filter({hasText:'示例培训材料'});
+   await materials.getByRole('button',{name:'查看',exact:true}).click();
+   const draft=page.getByRole('textbox',{name:'培训内容'});
+   await draft.fill('待保存的培训记录');
+   await page.getByRole('button',{name:'保存草稿',exact:true}).click();
+   await page.getByRole('alert').filter({hasText:'虚构保存冲突，请保留输入并重试。'}).waitFor();
+   assert.equal(await draft.inputValue(),'待保存的培训记录');
+   const reminders=tabs.getByRole('button',{name:'提醒',exact:true});
+   page.once('dialog',dialog=>dialog.dismiss());
+   await reminders.click();
+   assert.equal(await draft.inputValue(),'待保存的培训记录');
+   page.once('dialog',dialog=>dialog.accept());
+   await reminders.click();
+   await page.getByRole('heading',{name:'消息提醒',exact:true}).waitFor();
+   assert.deepEqual(writes,[]);
    await openFeature('我的学生');
-   await page.getByRole('button',{name:'课时与调班',exact:true}).click();
+   await page.getByRole('row').filter({has:page.getByRole('cell',{name:'虚构学生',exact:true})})
+    .filter({has:page.getByRole('cell',{name:'虚构班',exact:true})}).getByRole('button',{name:'课时与调班',exact:true}).click();
    const dialog=page.locator('#device-dialog');
    await dialog.getByLabel('申请类型',{exact:true}).selectOption('promotion');
    await dialog.getByLabel('目标班级',{exact:true}).selectOption('advanced');
@@ -102,7 +221,7 @@ async function scenario(browser,role){
    return;
   }
   if(role==='owner'){
-   await page.getByRole('heading',{name:'老板工作台',exact:true}).waitFor();
+   await page.getByRole('heading',{name:'今日工作台',exact:true}).waitFor();
    assert.equal(await page.getByRole('button',{name:'招新登记',exact:true}).count(),0);
    await page.getByRole('button',{name:'账号信息',exact:true}).click();
    await page.getByRole('heading',{name:'账号信息',exact:true}).waitFor();
@@ -111,6 +230,7 @@ async function scenario(browser,role){
    }
    await openFeature('学生与班级');
    await page.getByRole('heading',{name:'学生、课程与班级',exact:true}).waitFor();
+   assert.equal(await page.locator('#workbench-menu [data-workbench-page="directory"]').getAttribute('aria-current'),'page');
    assert.equal(await page.getByRole('button',{name:'调整课时',exact:true}).count(),0);
    assert.equal(await page.getByRole('button',{name:'编辑 / 多班 / 退班',exact:true}).count(),0);
    await page.evaluate(()=>ownerStaffDashboard());
@@ -199,12 +319,16 @@ async function scenario(browser,role){
    assert.equal(requests.includes('/v1/admin/report-runs'),false);
    if(role==='dual'){
     await page.evaluate(()=>dashboard());
+    await page.getByRole('button',{name:'功能菜单',exact:true}).click();
     await page.getByRole('button',{name:'切换身份',exact:true}).click();
     await page.getByRole('dialog').getByRole('button',{name:'教师',exact:true}).click();
-    await page.locator('#identity').getByText('虚构操作员 · 教师 · 虚构南校区',{exact:true}).waitFor();
+    await page.getByRole('button',{name:'功能菜单',exact:true}).click();
+    await page.locator('.workbench-scope').getByText('虚构南校区',{exact:true}).waitFor();
     await page.getByRole('button',{name:'切换身份',exact:true}).click();
     await page.getByRole('dialog').getByRole('button',{name:'校区管理员',exact:true}).click();
-    await page.locator('#identity').getByText('虚构操作员 · 校区管理员 · 虚构北校区',{exact:true}).waitFor();
+    await page.getByRole('button',{name:'功能菜单',exact:true}).click();
+    await page.locator('.workbench-scope').getByText('虚构北校区',{exact:true}).waitFor();
+    await page.keyboard.press('Escape');
    }
   }
   assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);

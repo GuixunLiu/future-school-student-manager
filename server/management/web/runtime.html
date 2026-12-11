@@ -6,37 +6,45 @@
   <title>未来学校 · 统一工作台</title>
   <link rel="icon" href="/future-school-logo.png">
   <link rel="stylesheet" href="/workspace.css">
-  <link rel="stylesheet" href="/runtime.css?v=dialog-actions-v1">
+  <link rel="stylesheet" href="/runtime.css?v=workbench-sections-v2">
   <script src="/face-engine.js?v=face-startup-v1" defer></script>
-  <script src="/runtime.js?v=reviewer-registration-v1" defer></script>
-  <script src="/teacher-runtime.js?v=teacher-roster-actions-v1" defer></script>
+  <script src="/runtime.js?v=workbench-sections-v2" defer></script>
+  <script src="/teacher-runtime.js?v=workbench-hig-v1" defer></script>
   <script src="/teacher-face.js?v=face-startup-v1" defer></script>
   <script src="/teacher-report.js?v=weekend-checkin-v1" defer></script>
   <script src="/report-history.js" defer></script>
   <script src="/admin-report.js?v=workbench-roles-v1" defer></script>
   <script src="/admin-monthly.js?v=monthly-registration-history-v1" defer></script>
-  <script src="/admin-renewal.js?v=reviewer-registration-v1" defer></script>
+  <script src="/admin-renewal.js?v=workbench-sections-v2" defer></script>
   <script src="/admin-balances.js" defer></script>
   <script src="/admin-enrollment.js?v=reviewer-registration-v1" defer></script>
   <script src="/admin-roster-sync.js" defer></script>
   <script src="/admin-accounts.js" defer></script>
-  <script src="/admin-schedule.js?v=weekend-checkin-v1" defer></script>
-  <script src="/admin-directory.js?v=assigned-teacher-names-v1" defer></script>
+  <script src="/admin-schedule.js?v=sidebar-workbench-v1" defer></script>
+  <script src="/admin-directory.js?v=workbench-sections-v2" defer></script>
   <script src="/admin-face.js?v=20261126" defer></script>
   <script src="/campus-workspace.js?v=registration-monthly-v1" defer></script>
   <script src="/staff-workflows.js?v=long-absence-effective-week-v1" defer></script>
-  <script src="/workbench-submissions.js?v=reviewer-registration-v1" defer></script>
+  <script src="/workbench-submissions.js?v=workbench-sections-v2" defer></script>
   <script src="/workbench-kpi.js?v=kpi-former-staff-v1" defer></script>
 </head>
 <body class="runtime-workbench">
-  <header>
+  <a id="workbench-skip" class="workbench-skip" href="#main" hidden>跳到主要内容</a>
+  <header id="workbench-header">
     <div class="brand"><span class="mark"><img src="/future-school-logo.png" alt=""></span><div><strong>未来学校</strong><small>统一工作台</small></div></div>
+    <div id="workbench-topbar" hidden></div>
     <div id="identity"></div>
   </header>
+  <div id="workbench-backdrop" aria-hidden="true" hidden></div>
   <nav id="workbench-navigation" class="workbench-navigation" aria-label="工作台导航" hidden></nav>
-  <main id="main" aria-live="polite"></main>
-  <div id="notice" role="status"></div>
-  <dialog id="device-dialog" aria-labelledby="dialog-title"><div id="dialog-content"></div><button id="close-dialog" class="secondary" type="button">关闭</button></dialog>
-  <footer>课堂与设备数据均按当前账号权限访问 · 操作结果以服务器为准</footer>
+  <main id="main" tabindex="-1"></main>
+  <nav id="workbench-tabs" class="workbench-tabbar" aria-label="常用页面" hidden></nav>
+  <div id="workbench-status" class="workbench-visually-hidden" role="status" aria-atomic="true"></div>
+  <div id="notice" role="status" aria-atomic="true"></div>
+  <dialog id="device-dialog" aria-labelledby="dialog-title">
+    <div class="workbench-sheet-controls"><button id="close-sheet" class="secondary" type="button" aria-label="关闭弹窗">×</button></div>
+    <div id="dialog-content"></div><button id="close-dialog" class="secondary" type="button">关闭</button>
+  </dialog>
+  <footer id="workbench-footer">课堂与设备数据均按当前账号权限访问 · 操作结果以服务器为准</footer>
 </body>
 </html>

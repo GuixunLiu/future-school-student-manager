@@ -42,7 +42,7 @@ function workFilingText(data){
 const workHome = () => hasStaffRole('owner')||hasStaffRole('account_admin')||hasStaffRole('campus_admin')
  ? dashboard() : hasStaffRole('performance_reviewer') ? feeReviewDashboard() : teacherDashboard();
 
-function workTable(headers, values){
+function workTable(headers, values, compact=false){
  const wrapper=node('div',undefined,'table-scroll workbench-table'),table=node('table'),head=node('thead'),tr=node('tr');
  for(const name of headers){const th=node('th',name);th.scope='col';tr.append(th);}
  head.append(tr);const body=node('tbody');
@@ -56,7 +56,9 @@ function workTable(headers, values){
   }
   body.append(row);
  }
- table.append(head,body);wrapper.append(table);return wrapper;
+ table.append(head,body);
+ if(compact)workbenchRecordCards(table);
+ wrapper.append(table);return wrapper;
 }
 
 function workSection(title){
@@ -122,7 +124,7 @@ function workRecordList(date, items, selected={}){
     const criteria=choices();
     return openWorkbenchForm(date,{id:item.id},()=>workbenchDashboard(date,criteria));
    },'secondary')
-  ])));
+  ]),true));
  }
  for(const control of controls)control.addEventListener('input',render);
  render();
@@ -177,7 +179,7 @@ async function workbenchDashboard(date=chinaToday(),recordFilters){
   progress.append(workTable(['校区','项目','归属周期','状态','份数'],data.progress.map(item=>[
    item.campus_name,item.title,item.period?workPeriodLabel(item.kind,item.period):null,
    workMaterialStatus(item)||'待填写',item.total
-  ])));sections.push(progress);
+  ]),true));sections.push(progress);
  }
  if(sections.length===2){
   const empty=workSection('暂无填报任务');empty.append(node('p','所选周期还没有可查看的材料。','hint'));sections.push(empty);
@@ -232,7 +234,9 @@ function workFeedbackTeacherPicker(teachers, values){
     group.append(node('p',campus));groups.set(key,group);
    }
    const option=button(display,()=>{
+    const changed=teacher!==selected;
     selected=teacher;updateSummary();details.open=false;summary.focus();
+    if(changed)summary.dispatchEvent(new Event('change',{bubbles:true}));
    },'feedback-teacher-choice');
    if(teacher===selected)option.setAttribute('aria-current','true');
    groups.get(key).append(option);
@@ -417,7 +421,7 @@ function workPicturePanel(data, form){
   if(remove){
    const control=button('移除'+label,()=>{
     remove();gallery.splice(gallery.indexOf(entry),1);previews?.unobserve(row);if(url)URL.revokeObjectURL(url);
-    removeButtons.delete(control);row.remove();
+    removeButtons.delete(control);row.remove();panel.dispatchEvent(new Event('change',{bubbles:true}));
    },'secondary');
    removeButtons.add(control);row.append(control);
   }
@@ -450,6 +454,7 @@ function workPicturePanel(data, form){
      addPicture('截图 '+(++selectedIndex),()=>file,()=>files.splice(files.indexOf(file),1));
     }
     const accepted='已添加 '+(batch.length-rejected.length)+' 张截图。';
+    if(rejected.length<batch.length)panel.dispatchEvent(new Event('change',{bubbles:true}));
     status.textContent=rejected.length?accepted+' 无法读取或格式不支持：'+rejected.join('、')+'。请重新截图或转成 PNG／JPEG。':accepted;
    }finally{
     selecting=false;input.disabled=busy;
@@ -522,11 +527,15 @@ async function openWorkbenchForm(date,options,onBack=()=>workbenchDashboard(date
  const monthly=workMonthlyKinds.has(data.kind);
  const context=[data.campus_name,data.author,monthly?null:period,workFilingText(data),workMaterialStatus(data)].filter(Boolean);
  const heading=campusHeading(monthly?period+' · '+data.form.title:data.form.title,context.join(' · '));
- heading.append(button('返回工作提交',onBack,'secondary'));
+ heading.append(button('返回工作提交',()=>{if(confirmWorkbenchLeave())return onBack();},'secondary'));
  if(hasStaffRole('performance_reviewer')&&data.status&&data.status!=='draft'&&data.form.fields.length){
   heading.append(button('下载表格',()=>downloadWorkbenchRows(data),'secondary'));
  }
  const panel=node('section',undefined,'panel workbench-panel'),form=node('form',undefined,'workbench-form');
+ const markEdited=event=>{
+  if(!event?.target.matches('input[type="search"],input[type="file"]'))form.dataset.workbenchDraft='dirty';
+ };
+ if(data.editable){form.addEventListener('input',markEdited);form.addEventListener('change',markEdited);}
  if(data.note)panel.append(node('p','审核意见 · '+data.note,'hint'));
  const rowContainer=node('div',undefined,'workbench-form-rows'),entries=[];
  const campusWeek=data.kind==='campus_week';
@@ -565,7 +574,9 @@ async function openWorkbenchForm(date,options,onBack=()=>workbenchDashboard(date
     appendFields(revenueGroup,monthlyFields,revenue.locked);
     if(revenue.missing){
      row.append(node('p','请先提交本月首周的营收目标。本周计划可以先保存草稿。','hint'),
-      button('填写首周营收目标',()=>openWorkbenchForm(date,{kind:data.kind,period:revenue.first_week},onBack),'secondary'));
+      button('填写首周营收目标',()=>{
+       if(confirmWorkbenchLeave())return openWorkbenchForm(date,{kind:data.kind,period:revenue.first_week},onBack);
+      },'secondary'));
     }else if(revenue.locked){
      row.append(node('p','已带入本月首周提交的营收目标。','hint'));
     }
@@ -586,7 +597,7 @@ async function openWorkbenchForm(date,options,onBack=()=>workbenchDashboard(date
   entries.push(entry);
   if(data.form.repeated&&data.editable)row.append(button('移除此行',()=>{
    if(entries.length<2){notify('请保留至少一条记录。');return;}
-   entries.splice(entries.indexOf(entry),1);row.remove();
+   entries.splice(entries.indexOf(entry),1);row.remove();markEdited();
   },feedbackEditor?'secondary feedback-remove-row':'secondary'));
   rowContainer.append(row);
  }
@@ -596,7 +607,7 @@ async function openWorkbenchForm(date,options,onBack=()=>workbenchDashboard(date
  }else if(data.form.fields.length){
   for(const values of data.rows)addRow(values);
   form.append(rowContainer);
-  if(data.form.repeated&&data.editable)form.append(button('添加一行',()=>addRow(),'secondary'));
+  if(data.form.repeated&&data.editable)form.append(button('添加一行',()=>{addRow();markEdited();},'secondary'));
   if(data.kind==='feedback_statistics'&&!data.editable){
    const group=data.rows.reduce((total,row)=>total+Number(row.group_feedback),0);
    const personal=data.rows.reduce((total,row)=>total+Number(row.private_feedback),0);
@@ -611,12 +622,13 @@ async function openWorkbenchForm(date,options,onBack=()=>workbenchDashboard(date
   const save=node('button','保存草稿','secondary'),send=node('button','提交');
   save.type=send.type='submit';save.value='draft';send.value='submitted';save.formNoValidate=campusWeek;
   send.disabled=Boolean(revenue?.missing);
-  bar.append(save,send);form.append(bar);
+  const errorMessage=node('p',undefined,'workbench-inline-error');errorMessage.setAttribute('role','alert');
+  bar.append(save,send);form.append(errorMessage,bar);
   form.addEventListener('submit',async event=>{
    event.preventDefault();
    const action=event.submitter?.value||'submitted';
    if(save.disabled||(action==='submitted'&&send.disabled))return;
-   save.disabled=send.disabled=true;pictures?.setBusy(true);
+   save.disabled=send.disabled=true;form.setAttribute('aria-busy','true');errorMessage.textContent='';pictures?.setBusy(true);
    let committed=false;
    try{
     const rows=entries.length?entries.map(({controls,teacherSelection})=>({
@@ -626,6 +638,7 @@ async function openWorkbenchForm(date,options,onBack=()=>workbenchDashboard(date
     const result=await api('/v1/workbench/forms',{kind:data.kind,period:data.period,revision:data.revision,
      action,rows,...(pictures?await pictures.collect(action):{})},'PUT');
     committed=true;
+    delete form.dataset.workbenchDraft;form.removeAttribute('aria-busy');
     try{await openWorkbenchForm(date,{id:result.id},onBack);}
     catch{
      const message=(action==='draft'?'草稿已保存。':'材料已提交。')+'页面刷新失败，请返回工作提交后重新打开。';
@@ -634,8 +647,9 @@ async function openWorkbenchForm(date,options,onBack=()=>workbenchDashboard(date
     notify(action==='draft'?'草稿已保存。':'材料已提交。');
    }catch(error){
     if(error.code==='workbench_picture_upload')pictures?.resetStaged();
-    pictures?.showError(error);showError(error);
-   }finally{if(!committed){save.disabled=false;send.disabled=Boolean(revenue?.missing);pictures?.setBusy(false);}}
+    if(pictures)pictures.showError(error);
+    else errorMessage.textContent=error.message||'保存失败，请重试。';
+   }finally{form.removeAttribute('aria-busy');if(!committed){save.disabled=false;send.disabled=Boolean(revenue?.missing);pictures?.setBusy(false);}}
   });
  }
  panel.append(form);
@@ -943,7 +957,7 @@ async function workbenchEnrollment(date,monthly=false,options={}){
  if(data.counts){
   const overview=workSection('校区人数汇总');
   overview.append(workTable(['校区','新招学员人数','续费学员人数'],
-   data.counts.map(item=>[item.campus_name,item.new_students,item.renewal_students])));
+   data.counts.map(item=>[item.campus_name,item.new_students,item.renewal_students]),true));
   $('main').replaceChildren(heading,overview);return;
  }
  if(monthly){
