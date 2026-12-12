@@ -1295,6 +1295,15 @@ INSERT INTO schema_migrations VALUES('runtime-teacher-plan-account-extensions-v1
 """
 
 
+REGISTRATION_GIFT_HOURS_VERSION = 'runtime-registration-gift-hours-v1'
+REGISTRATION_GIFT_HOURS_SCHEMA = """
+ALTER TABLE enrollment_records ADD COLUMN gifted_units INTEGER CHECK(gifted_units BETWEEN 0 AND 10000000);
+ALTER TABLE renewal_records ADD COLUMN gifted_units INTEGER CHECK(gifted_units BETWEEN 0 AND units_added);
+INSERT INTO schema_migrations VALUES('runtime-registration-gift-hours-v1',
+    EXTRACT(EPOCH FROM clock_timestamp())::BIGINT);
+"""
+
+
 def upgrade_staff_schema(connection):
     """Apply runtime migrations in a transaction on an initialized database."""
     with connection.transaction():
@@ -1331,7 +1340,8 @@ def upgrade_staff_schema(connection):
                                 (LESSON_TEACHER_FEE_OVERRIDES_VERSION, LESSON_TEACHER_FEE_OVERRIDES_SCHEMA),
                                 (STUDENT_LONG_ABSENCES_VERSION, STUDENT_LONG_ABSENCES_SCHEMA),
                                 (WEEKLY_PLAN_LEADS_VERSION, WEEKLY_PLAN_LEADS_SCHEMA),
-                                (TEACHER_PLAN_ACCOUNT_EXTENSIONS_VERSION, TEACHER_PLAN_ACCOUNT_EXTENSIONS_SCHEMA)):
+                                (TEACHER_PLAN_ACCOUNT_EXTENSIONS_VERSION, TEACHER_PLAN_ACCOUNT_EXTENSIONS_SCHEMA),
+                                (REGISTRATION_GIFT_HOURS_VERSION, REGISTRATION_GIFT_HOURS_SCHEMA)):
             if not connection.execute('SELECT 1 FROM schema_migrations WHERE version=%s', (version,)).fetchone():
                 connection.execute(schema)
 
@@ -1351,7 +1361,7 @@ def full_schema():
             + KPI_FORMER_STAFF_SCHEMA + TEACHER_FILING_EXTENSIONS_SCHEMA + REGISTRATION_REWARDS_SCHEMA
             + HISTORICAL_REGISTRATIONS_SCHEMA + HISTORICAL_REWARDS_SCHEMA + HISTORICAL_MONTH_DETAILS_SCHEMA
             + LESSON_TEACHER_FEE_OVERRIDES_SCHEMA + STUDENT_LONG_ABSENCES_SCHEMA + WEEKLY_PLAN_LEADS_SCHEMA
-            + TEACHER_PLAN_ACCOUNT_EXTENSIONS_SCHEMA)
+            + TEACHER_PLAN_ACCOUNT_EXTENSIONS_SCHEMA + REGISTRATION_GIFT_HOURS_SCHEMA)
 
 
 REQUIRED_MIGRATIONS = ('fresh-start-runtime-v2', STAFF_FEATURES_VERSION,
@@ -1364,7 +1374,8 @@ REQUIRED_MIGRATIONS = ('fresh-start-runtime-v2', STAFF_FEATURES_VERSION,
                        MULTI_CAMPUS_ADMIN_VERSION, KPI_FORMER_STAFF_VERSION, TEACHER_FILING_EXTENSIONS_VERSION,
                        REGISTRATION_REWARDS_VERSION, HISTORICAL_REGISTRATIONS_VERSION, HISTORICAL_REWARDS_VERSION,
                        HISTORICAL_MONTH_DETAILS_VERSION, LESSON_TEACHER_FEE_OVERRIDES_VERSION,
-                       STUDENT_LONG_ABSENCES_VERSION, WEEKLY_PLAN_LEADS_VERSION, TEACHER_PLAN_ACCOUNT_EXTENSIONS_VERSION)
+                       STUDENT_LONG_ABSENCES_VERSION, WEEKLY_PLAN_LEADS_VERSION, TEACHER_PLAN_ACCOUNT_EXTENSIONS_VERSION,
+                       REGISTRATION_GIFT_HOURS_VERSION)
 REQUIRED_TABLES = (*re.findall(r'CREATE TABLE ([a-z_]+)\s*\(', full_schema()), 'effective_device_classes',
                    'effective_campus_admin_access')
 

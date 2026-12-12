@@ -49,6 +49,12 @@ def canonical_digest(action, payload):
     return hashlib.sha256(raw).hexdigest()
 
 
+def registration_digest(action, data):
+    # Zero gifts and a missing gift field describe the same legacy request.
+    payload = data if data.get('gifted_units') else {key: value for key, value in data.items() if key != 'gifted_units'}
+    return canonical_digest(action, payload)
+
+
 def account_password_command_digest(action, data, actor):
     payload = dict(data, password=data.get('password') or DEFAULT_ACCOUNT_PASSWORD)
     salt = canonical_digest(action, [actor['org_id'], actor['id'], data['command_ref']])
@@ -603,7 +609,8 @@ class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, Ca
 
     def admin_create_student(self, token, data):
         reference = data['command_ref']
-        digest = canonical_digest('admin_create_student', data)
+        gifted_units = data.get('gifted_units', 0)
+        digest = registration_digest('admin_create_student', data)
         def run(db, actor):
             if 'performance_reviewer' in actor['roles']:
                 actor = self._reviewer_registration_actor(db, actor, data.get('campus_id'))
@@ -620,6 +627,9 @@ class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, Ca
             prior = self._prior(db, actor, reference, digest)
             if prior:
                 return prior
+            if (type(gifted_units) is not int or not 0 <= gifted_units <= MAX_UNITS
+                    or data['opening_units'] - gifted_units < MIN_UNITS):
+                raise Problem(422, 'invalid_gifted_units', '请核对购买、赠送和期初入账课时')
             if not data['name'].strip() or not data['external_ref'].strip():
                 raise Problem(422, 'invalid_student', '请填写学生姓名和学号')
             referral = (data.get('recommended_teacher_id'), data.get('trial_teacher_id'))
@@ -660,10 +670,10 @@ class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, Ca
                                                     data['source_ref'], enrollment_id, data['reason'], now)
             db.execute('''INSERT INTO enrollment_records
                 (id,org_id,student_id,class_id,occurred_at,source_ref,actor_id,created_at,
-                 recommended_teacher_id,trial_teacher_id,workbench_grade,workbench_contact)
-                VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)''',
+                 recommended_teacher_id,trial_teacher_id,workbench_grade,workbench_contact,gifted_units)
+                VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)''',
                 (enrollment_id, actor['org_id'], student_id, data['class_id'],
-                 data['occurred_at'], data['source_ref'], actor['id'], now, *referral, grade, contact))
+                 data['occurred_at'], data['source_ref'], actor['id'], now, *referral, grade, contact, gifted_units))
             self._record_enrollment_bonus(db, actor, enrollment_id, data['occurred_at'])
             added = db.execute('''WITH enrolled AS (
                 INSERT INTO lesson_students(org_id,class_id,lesson_id,student_id,expected,charge_units)
@@ -680,14 +690,15 @@ class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, Ca
                         'enrollment_id': enrollment_id, 'ledger_id': ledger_id,
                         'class_id': data['class_id'], 'class_name': class_row['name'],
                         'name': data['name'], 'external_ref': data['external_ref'],
-                        'opening_units': data['opening_units'],
+                        'opening_units': data['opening_units'], 'gifted_units': gifted_units,
                         'balance_units': data['opening_units'], 'balance_revision': 1,
                         'occurred_at': data['occurred_at'], 'source_ref': data['source_ref'],
                         'lesson_rosters_changed': bool(added), 'audited': True}
             self._audit(db, actor, 'admin_student_enrolled', enrollment_id,
                         {'student_id': student_id, 'class_id': data['class_id'],
                          'name': data['name'], 'external_ref': data['external_ref'],
-                         'opening_units': data['opening_units'], 'occurred_at': data['occurred_at'],
+                         'opening_units': data['opening_units'], 'gifted_units': gifted_units,
+                         'occurred_at': data['occurred_at'],
                          'source_ref': data['source_ref'], 'reason': data['reason'],
                          'lesson_rosters_changed': bool(added)}, now)
             self._save_command(db, actor, reference, digest, response, now)
@@ -819,7 +830,8 @@ class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, Ca
 
     def admin_renewal(self, token, data):
         reference = data['command_ref']
-        digest = canonical_digest('admin_renewal', data)
+        gifted_units = data.get('gifted_units', 0)
+        digest = registration_digest('admin_renewal', data)
         def run(db, actor):
             if 'performance_reviewer' in actor['roles']:
                 actor = self._reviewer_registration_actor(db, actor, data.get('campus_id'))
@@ -860,6 +872,10 @@ class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, Ca
             prior = self._prior(db, actor, reference, digest)
             if prior:
                 return prior
+            if type(gifted_units) is not int or not 0 <= gifted_units <= data['units_added']:
+                raise Problem(422, 'invalid_gifted_units', '赠送课时须在零和总入账课时之间')
+            if gifted_units == data['units_added'] and data['amount_cents'] > 0:
+                raise Problem(422, 'gifted_renewal_amount', '全部为赠送课时时，实收金额应为 0 元')
             if not data['source_ref'].strip():
                 raise Problem(422, 'invalid_source_ref', '请填写业务来源编号')
             if (type(data['amount_cents']) is not int or not 0 <= data['amount_cents'] <= 100000000 or
@@ -890,11 +906,11 @@ class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, Ca
             revision = student['revision'] + 1
             db.execute('''INSERT INTO renewal_records
                 (id,org_id,student_id,course_id,units_added,amount_cents,unit_price_cents,
-                 occurred_at,source_ref,actor_id,reason,created_at,campus_id,followup_teacher_id,renewal_bonus_cents)
-                VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)''',
+                 occurred_at,source_ref,actor_id,reason,created_at,campus_id,followup_teacher_id,renewal_bonus_cents,gifted_units)
+                VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)''',
                 (renewal_id, actor['org_id'], data['student_id'], data['course_id'], data['units_added'],
                  data['amount_cents'], data['unit_price_cents'], data['occurred_at'],
-                 data['source_ref'], actor['id'], data['reason'], now, campus_id, followup_teacher, bonus))
+                 data['source_ref'], actor['id'], data['reason'], now, campus_id, followup_teacher, bonus, gifted_units))
             db.execute('''UPDATE student_balances SET units=%s,revision=%s,updated_at=%s
                 WHERE org_id=%s AND student_id=%s AND revision=%s''',
                 (units, revision, now, actor['org_id'], data['student_id'], student['revision']))
@@ -910,7 +926,7 @@ class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, Ca
                 (actor['org_id'], data['student_id'])).fetchall()
             for binding in bindings:
                 payload = {'student_name': student['name'], 'course_id': course['id'],
-                           'course_name': course['name'], 'units_added': data['units_added'],
+                           'course_name': course['name'], 'units_added': data['units_added'], 'gifted_units': gifted_units,
                            'amount_cents': data['amount_cents'], 'balance_units': units,
                            'occurred_at': data['occurred_at'], 'source_ref': data['source_ref']}
                 db.execute('''INSERT INTO notification_outbox
@@ -922,7 +938,7 @@ class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, Ca
             response = {'accepted': True, 'duplicate': False, 'renewal_id': renewal_id,
                         'ledger_id': ledger_id, 'student_id': data['student_id'],
                         'course_id': course['id'], 'course_name': course['name'],
-                        'units_added': data['units_added'], 'amount_cents': data['amount_cents'],
+                        'units_added': data['units_added'], 'gifted_units': gifted_units, 'amount_cents': data['amount_cents'],
                         'unit_price_cents': data['unit_price_cents'],
                         'previous_balance_units': student['units'], 'balance_units': units,
                         'balance_revision': revision, 'occurred_at': data['occurred_at'],
@@ -932,7 +948,7 @@ class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, Ca
                         'wechat_sending_enabled': False, 'audited': True}
             self._audit(db, actor, 'admin_renewal_recorded', renewal_id,
                         {'student_id': data['student_id'], 'course_id': course['id'],
-                         'units_added': data['units_added'], 'amount_cents': data['amount_cents'],
+                         'units_added': data['units_added'], 'gifted_units': gifted_units, 'amount_cents': data['amount_cents'],
                          'unit_price_cents': data['unit_price_cents'],
                          'previous_balance_units': student['units'], 'balance_units': units,
                          'occurred_at': data['occurred_at'], 'source_ref': data['source_ref'],
@@ -3211,11 +3227,13 @@ class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, Ca
             SELECT e.id,e.student_id,s.name AS student_name,e.class_id,
                 c.name AS class_name,e.occurred_at,e.source_ref,u.display_name AS actor_name,
                 recommend.display_name AS recommended_teacher_name,trial.display_name AS trial_teacher_name,
-                FALSE AS historical,FALSE AS month_only,NULL::text AS occurred_on,NULL::integer AS amount_cents
+                FALSE AS historical,FALSE AS month_only,NULL::text AS occurred_on,NULL::integer AS amount_cents,
+                ob.units AS opening_units,e.gifted_units
             FROM enrollment_records e
             JOIN students s ON s.org_id=e.org_id AND s.id=e.student_id
             JOIN classes c ON c.org_id=e.org_id AND c.id=e.class_id
             JOIN users u ON u.org_id=e.org_id AND u.id=e.actor_id
+            LEFT JOIN opening_balances ob ON ob.org_id=e.org_id AND ob.student_id=e.student_id AND ob.review_ref=e.source_ref
             LEFT JOIN users recommend ON recommend.org_id=e.org_id AND recommend.id=e.recommended_teacher_id
             LEFT JOIN users trial ON trial.org_id=e.org_id AND trial.id=e.trial_teacher_id
             WHERE e.org_id=%s AND e.occurred_at>=%s AND e.occurred_at<%s
@@ -3223,7 +3241,7 @@ class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, Ca
             UNION ALL
             SELECT h.id,h.student_id,h.student_name,NULL,h.course_name,
                 extract(epoch FROM h.occurred_on::timestamp AT TIME ZONE INTERVAL '+08:00')::bigint,
-                NULL,NULL,h.recommended_teacher,h.trial_teacher,TRUE,h.month_only,h.occurred_on::text,h.amount_cents
+                NULL,NULL,h.recommended_teacher,h.trial_teacher,TRUE,h.month_only,h.occurred_on::text,h.amount_cents,NULL,NULL
             FROM workbench_historical_registrations h
             WHERE h.org_id=%s AND h.occurred_on>=%s AND h.occurred_on<%s AND h.kind='enrollment'
               AND (%s::text IS NULL OR h.campus_id=%s)
@@ -3232,7 +3250,7 @@ class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, Ca
             SELECT r.id,r.student_id,s.name AS student_name,
                 r.course_id,co.name AS course_name,r.units_added,r.amount_cents,r.unit_price_cents,
                 {RENEWAL_REPORT_TIME} AS occurred_at,r.source_ref,r.reason,u.display_name AS actor_name,followup.display_name AS followup_teacher_name,
-                FALSE AS historical,FALSE AS month_only,NULL::text AS occurred_on
+                FALSE AS historical,FALSE AS month_only,NULL::text AS occurred_on,r.gifted_units
             FROM {RENEWAL_REPORT_SOURCE}
             JOIN students s ON s.org_id=r.org_id AND s.id=r.student_id
             JOIN courses co ON co.org_id=r.org_id AND co.id=r.course_id
@@ -3243,7 +3261,7 @@ class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, Ca
             UNION ALL
             SELECT h.id,h.student_id,h.student_name,NULL,h.course_name,NULL,h.amount_cents,NULL,
                 extract(epoch FROM h.occurred_on::timestamp AT TIME ZONE INTERVAL '+08:00')::bigint,
-                NULL,NULL,NULL,h.followup_teacher,TRUE,h.month_only,h.occurred_on::text
+                NULL,NULL,NULL,h.followup_teacher,TRUE,h.month_only,h.occurred_on::text,NULL
             FROM workbench_historical_registrations h
             WHERE h.org_id=%s AND h.occurred_on>=%s AND h.occurred_on<%s AND h.kind='renewal'
               AND (%s::text IS NULL OR h.campus_id=%s)

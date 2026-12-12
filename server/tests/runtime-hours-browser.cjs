@@ -31,8 +31,8 @@ async function verify(browser,scale){
    '/v1/admin/schedule-templates':{items:[]},
    '/v1/admin/report-runs':{items:[]},
    '/v1/admin/reports/monthly':{month:'2026-11',month_start:'2026-11-01',month_end:'2026-11-30',generated_at:1,final_period:false,enrollments:[],
-    overall:{new_students:0,renewal_students:1,renewal_events:1,renewal_units:10*scale,renewal_amount_cents:20000},
-    renewals:[{occurred_at:1,student_name:'虚构学生',course_name:'虚构课',units_added:10*scale,amount_cents:20000,unit_price_cents:2000}]}
+    overall:{new_students:0,renewal_students:1,renewal_events:1,renewal_units:46*scale,renewal_amount_cents:80000},
+    renewals:[{occurred_at:1,student_name:'虚构学生',course_name:'虚构课',units_added:46*scale,gifted_units:6*scale,amount_cents:80000,unit_price_cents:2000}]}
   };
   if(responses[name])return route.fulfill({json:responses[name]});
   const file=name==='/runtime'?'runtime.html':path.basename(name),target=path.join(assets,file);
@@ -49,17 +49,22 @@ async function verify(browser,scale){
   await page.locator('.renewal-balance').filter({hasText:'35 课时'}).waitFor();
   assert.equal(await page.locator('[data-action=renew][data-student-id=pending]').isDisabled(),true);
   await page.locator('[data-action=renew][data-student-id=s]').click();
-  await page.getByLabel('续费课时',{exact:true}).fill('10');
-  assert.equal(await page.getByLabel('实收金额（元）',{exact:true}).inputValue(),'200.00');
+  await page.getByLabel('购买课时',{exact:true}).fill('40');
+  await page.getByLabel('赠送课时',{exact:true}).fill('6');
+  const split='购买 40 课时 · 赠送 6 课时 · 合计 46 课时';
+  await page.getByText(split,{exact:true}).waitFor();
+  assert.equal(await page.getByLabel('实收金额（元）',{exact:true}).inputValue(),'800.00');
   await page.getByLabel('跟进老师',{exact:true}).selectOption('t');
   await page.getByLabel('业务发生时间（北京时间）',{exact:true}).fill('2026-11-05T10:00');
   await page.getByText('本笔计入 2026年11月 月报。',{exact:true}).waitFor();
   await page.getByLabel('业务来源编号',{exact:true}).fill('fiction-renew');
   await page.getByRole('checkbox').check();
   await page.getByRole('button',{name:'确认续费并入账',exact:true}).click();
-  await page.locator('.renewal-balance').filter({hasText:'45 课时'}).waitFor();
-  assert.equal(writes[0].units_added,10*scale);
-  assert.equal(writes[0].amount_cents,20000);
+  await page.locator('.renewal-balance').filter({hasText:'81 课时'}).waitFor();
+  await page.locator('#main').getByText(split,{exact:true}).waitFor();
+  assert.equal(writes[0].units_added,46*scale);
+  assert.equal(writes[0].gifted_units,6*scale);
+  assert.equal(writes[0].amount_cents,80000);
   assert.equal(writes[0].followup_teacher_id,'t');
   assert.equal(writes[0].occurred_at,Date.parse('2026-11-05T10:00:00+08:00')/1000);
   await page.getByRole('button',{name:'查看2026年11月月报',exact:true}).click();
@@ -69,11 +74,14 @@ async function verify(browser,scale){
   await page.getByLabel('学生姓名',{exact:true}).fill('虚构新生');await page.getByLabel('学生学号',{exact:true}).fill('fiction-new');
   await page.getByLabel('年级',{exact:true}).fill('五年级');await page.getByLabel('联系电话',{exact:true}).fill('01000000000');
   for(const label of ['推荐教师','体验课教师'])await page.getByLabel(label,{exact:true}).selectOption('t');
-  await page.getByLabel('期初课时（允许负数）',{exact:true}).fill(scale===100?'-1.25':'-1');
+  await page.getByLabel('购买课时（欠课填负数）',{exact:true}).fill(scale===100?'-1.25':'-1');
+  await page.locator('#main').getByLabel('赠送课时',{exact:true}).fill('6');
   await page.getByLabel('报名或收款凭证编号',{exact:true}).fill('fiction-opening');
   await page.getByRole('checkbox').check();await page.getByRole('button',{name:'确认招新并入班',exact:true}).click();
   await page.waitForFunction(()=>document.getElementById('notice').textContent.includes('虚构提交已捕获'));
-  assert.equal(writes.find(w=>w.path==='/v1/admin/students').opening_units,scale===100?-125:-1);
+  const enrollment=writes.find(w=>w.path==='/v1/admin/students');
+  assert.equal(enrollment.opening_units,scale===100?475:5);
+  assert.equal(enrollment.gifted_units,6*scale);
   await page.evaluate(()=>adminScheduleDashboard());
   await page.getByLabel('授课教师',{exact:true}).selectOption('t');
   await page.getByLabel('统一扣课课时',{exact:true}).fill(scale===100?'1.5':'1');
@@ -81,7 +89,7 @@ async function verify(browser,scale){
   await page.waitForFunction(()=>document.getElementById('notice').textContent.includes('虚构提交已捕获'));
   assert.equal(writes.find(w=>w.path==='/v1/admin/lessons').charge_units,scale===100?150:1);
   await page.evaluate(()=>adminMonthlyReport());
-  await page.getByText('+10 课时',{exact:true}).waitFor();
+  await page.locator('#main').getByText(split,{exact:true}).waitFor();
   assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);
   const result=await page.evaluate(async()=>{try{await api('/bad-response');return null;}catch(error){return {message:error.message,status:error.status};}});
   assert.deepEqual(result,{message:'服务暂时不可用，请稍后重试（502）',status:502});

@@ -5046,6 +5046,34 @@ class RuntimeBusinessTests(PermissionAlignmentChecks, unittest.TestCase):
         self.assertEqual(receipt_before,self.read('SELECT occurred_at,amount_cents,units_added FROM renewal_records WHERE id=%s',(receipt_id,)))
         self.assertEqual(ledger_before,self.read('SELECT units,revision FROM student_balances WHERE student_id=%s',(result['student_id'],)))
 
+    def test_registration_gifted_hours_credit_the_total_once_and_report_the_split(self):
+        north, _, campus, _, reviewer = self.permission_fixture()
+        now = int(datetime.fromisoformat('2026-12-12T10:00:00+08:00').timestamp())
+        self.store.clock = lambda: now
+        with psycopg.connect(self.conninfo) as db:
+            db.execute('UPDATE auth_sessions SET expires_at=%s', (now + 86400,))
+        enrollment = self.enrollment_data(occurred_at=now, opening_units=4600, gifted_units=600,
+                                          recommended_teacher_id='teacher-a', trial_teacher_id='teacher-a')
+        student = self.store.admin_create_student(campus, enrollment)
+        self.assertEqual((4600, 600, 4600),(student['opening_units'],student['gifted_units'],student['balance_units']))
+        self.assertTrue(self.store.admin_create_student(campus, enrollment)['duplicate'])
+        renewal = self.renewal_data(occurred_at=now,campus_id=north,student_id=student['student_id'],units_added=4600,
+                                    gifted_units=600,amount_cents=80000,unit_price_cents=2000)
+        self.assert_problem(422,'invalid_gifted_units',self.store.admin_renewal,campus,dict(renewal,gifted_units=4601))
+        self.assert_problem(422,'gifted_renewal_amount',self.store.admin_renewal,campus,dict(renewal,gifted_units=4600))
+        result = self.store.admin_renewal(campus, renewal)
+        self.assertEqual((9200,4600,600,80000,5000),tuple(result[key] for key in
+                         ('balance_units','units_added','gifted_units','amount_cents','renewal_bonus_cents')))
+        self.assertTrue(self.store.admin_renewal(campus, renewal)['duplicate'])
+        self.assert_problem(409,'idempotency_conflict',self.store.admin_renewal,campus,dict(renewal,gifted_units=599))
+        self.assertEqual(9200,self.read('SELECT units FROM student_balances WHERE student_id=%s',(student['student_id'],))['units'])
+        for report in (self.store.admin_monthly_report(campus,'2026-12'),self.store.workbench_enrollment(reviewer,'2026-12-12',True)):
+            self.assertEqual((4600,600),tuple(report['enrollments'][0][key] for key in ('opening_units','gifted_units')))
+            self.assertEqual((4600,600),tuple(report['renewals'][0][key] for key in ('units_added','gifted_units')))
+        free = dict(renewal, command_ref='gift-only-renewal', source_ref='gift-only-source',
+                    units_added=200,gifted_units=200,amount_cents=0,followup_teacher_id=None)
+        self.assertEqual(0,self.store.admin_renewal(campus,free)['renewal_bonus_cents'])
+
     def test_renewal_price_snapshot_survives_course_price_change(self):
         renewed = self.store.admin_renewal(ADMIN_TOKEN, self.renewal_data(
             amount_cents=200000, unit_price_cents=10000))

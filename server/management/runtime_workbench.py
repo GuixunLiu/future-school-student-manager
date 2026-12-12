@@ -793,12 +793,14 @@ class Workbench:
                     e.workbench_contact AS contact,co.name AS course_name,e.occurred_at,e.source_ref,
                     rec.display_name AS recommended_teacher,trial.display_name AS trial_teacher,
                     u.display_name AS operator,c.id AS campus_id,c.name AS campus_name,
-                    b.status,b.cents,b.month,b.note,b.split_teachers,NULL::integer AS amount_cents
+                    b.status,b.cents,b.month,b.note,b.split_teachers,NULL::integer AS amount_cents,
+                    ob.units AS opening_units,e.gifted_units
                 FROM enrollment_records e JOIN students s ON s.org_id=e.org_id AND s.id=e.student_id
                 JOIN classes cl ON cl.org_id=e.org_id AND cl.id=e.class_id
                 LEFT JOIN courses co ON co.org_id=cl.org_id AND co.id=cl.course_id
                 LEFT JOIN campuses c ON c.org_id=cl.org_id AND c.id=cl.campus_id
                 JOIN users u ON u.org_id=e.org_id AND u.id=e.actor_id
+                LEFT JOIN opening_balances ob ON ob.org_id=e.org_id AND ob.student_id=e.student_id AND ob.review_ref=e.source_ref
                 LEFT JOIN users rec ON rec.org_id=e.org_id AND rec.id=e.recommended_teacher_id
                 LEFT JOIN users trial ON trial.org_id=e.org_id AND trial.id=e.trial_teacher_id
                 LEFT JOIN enrollment_bonus_claims b ON b.org_id=e.org_id AND b.enrollment_id=e.id
@@ -808,7 +810,7 @@ class Workbench:
             renewals = db.execute(f'''SELECT r.id,r.student_id,s.name AS student_name,
                     d.grade,d.contact,d.previous_course,
                     co.name AS course_name,{RENEWAL_REPORT_TIME} AS occurred_at,r.source_ref,c.id AS campus_id,c.name AS campus_name,
-                    u.display_name AS followup_teacher,r.renewal_bonus_cents,r.amount_cents
+                    u.display_name AS followup_teacher,r.renewal_bonus_cents,r.amount_cents,r.units_added,r.gifted_units
                 FROM {RENEWAL_REPORT_SOURCE} JOIN students s ON s.org_id=r.org_id AND s.id=r.student_id
                 JOIN courses co ON co.org_id=r.org_id AND co.id=r.course_id
                 LEFT JOIN campuses c ON c.org_id=r.org_id AND c.id=r.campus_id

@@ -1036,12 +1036,13 @@ function workbenchRegistrationTables(date,data,monthly,refresh){
   if(item.note)status.append(node('p',item.note));
   if(data.reviewer&&item.status==='pending')status.append(button('核对奖励',()=>workbenchBonusDialog(item,item.award_cents??data.bonus_cents,refresh),'secondary'));
   return [index+1,studentName(item),...(monthly?[item.campus_name]:[]),item.grade,item.course_name,item.contact,registrationDate(item),
+   registrationHours(item.opening_units,item.gifted_units),
    ...(showEnrollmentAmount?[item.amount_cents==null?'—':teachingFeeMoney(item.amount_cents)]:[]),
    ...(showEnrollmentSource?[[item.source_channel,item.followup_teacher].filter(Boolean).join(' · ')]:[]),
    item.source_ref,item.recommended_teacher,item.trial_teacher,item.operator,status];
  });
  if(enrollmentRows.length){
-  const table=workTable(['序号','学生姓名',...(monthly?['校区']:[]),'年级','课程名称','联系电话','报名日期',
+  const table=workTable(['序号','学生姓名',...(monthly?['校区']:[]),'年级','课程名称','联系电话','报名日期','期初课时',
    ...(showEnrollmentAmount?['缴费金额']:[]),...(showEnrollmentSource?['来源及跟进教师']:[]),
    '报名或收款凭证编号','推荐教师','体验课教师','经办校区管理员','纳新奖励'],enrollmentRows);
   table.classList.add('workbench-register-table');enrollment.append(table);
@@ -1049,13 +1050,13 @@ function workbenchRegistrationTables(date,data,monthly,refresh){
  else enrollment.append(node('p',period+'暂无纳新登记。','hint'));
  enrollment.append(node('p','合计 '+enrollmentRows.length+' 人','hint'));
  const renewalRows=data.renewals.map((item,index)=>[index+1,studentName(item),...(monthly?[item.campus_name]:[]),item.grade,item.previous_course,
-  item.course_name,item.contact,registrationDate(item),item.source_ref,
+  item.course_name,item.contact,registrationDate(item),registrationHours(item.units_added,item.gifted_units),item.source_ref,
   ...(showRenewalAmount?[teachingFeeMoney(item.amount_cents)]:[]),
   item.followup_teacher,item.renewal_bonus_cents?teachingFeeMoney(item.renewal_bonus_cents):'—',
   data.campus&&!item.historical?button('补填资料',()=>workbenchRenewalDialog(date,item),'secondary'):'—']);
  if(renewalRows.length){
   const table=workTable(['序号','学生姓名',...(monthly?['校区']:[]),'年级','原课程名称','续费后课程名称','联系电话',
-   '续费日期','收款凭证编号',...(showRenewalAmount?['实收金额']:[]),'跟进老师','续费奖励','操作'],renewalRows);
+   '续费日期','续费课时','收款凭证编号',...(showRenewalAmount?['实收金额']:[]),'跟进老师','续费奖励','操作'],renewalRows);
   table.classList.add('workbench-register-table');renewal.append(table);
  }
  else renewal.append(node('p',period+'暂无续费登记。','hint'));

@@ -21,6 +21,29 @@ function lessonUnits(value){
  return Number.isSafeInteger(rounded)&&Math.abs(scaled-rounded)<1e-7?rounded:NaN;
 }
 function hourInput(input,min,max){input.min=String(min/hourUnitScale());input.max=String(max/hourUnitScale());input.step=String(1/hourUnitScale());input.inputMode='decimal';}
+function registrationHours(total,gifted){
+ if(total==null)return '—';
+ if(gifted==null)return '合计 '+teacherLessonHours(total);
+ const paid=total-gifted;
+ const purchase=paid<0?'期初欠课 '+teacherLessonHours(-paid):'购买 '+teacherLessonHours(paid);
+ return purchase+' · 赠送 '+teacherLessonHours(gifted)+' · 合计 '+teacherLessonHours(total);
+}
+function registrationCreditInputs(form,paidLabel,min,max,initialPaid=''){
+ const paid=field(form,paidLabel,'number'),gift=field(form,'赠送课时','number');
+ hourInput(paid,min,max);hourInput(gift,0,max);
+ paid.value=initialPaid;gift.required=false;gift.placeholder='0';
+ const summary=node('p',undefined,'hint');summary.setAttribute('role','status');
+ const read=()=>{
+  const purchased=lessonUnits(paid.value||'0'),gifted=lessonUnits(gift.value||'0');
+  return {purchased,gifted,total:purchased+gifted};
+ };
+ function update(){
+  paid.setCustomValidity('');gift.setCustomValidity('');
+  const {total,gifted}=read();summary.textContent=Number.isSafeInteger(total)&&gifted>=0?registrationHours(total,gifted):'';
+ }
+ paid.addEventListener('input',update);gift.addEventListener('input',update);update();form.append(summary);
+ return {paid,gift,summary,read};
+}
 function deviceCommand(kind,deviceId){const key=kind+':'+deviceId;if(!deviceCommands.has(key))deviceCommands.set(key,runtimeRequestRef());return{key,command_ref:deviceCommands.get(key)};}
 function node(tag,text,className){const element=document.createElement(tag);if(text!==undefined)element.textContent=text;if(className)element.className=className;return element;}
 function button(text,action,kind=''){const element=node('button',text,kind);element.type='button';element.addEventListener('click',()=>Promise.resolve().then(action).catch(showError));return element;}

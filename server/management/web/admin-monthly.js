@@ -49,13 +49,13 @@ async function adminMonthlyReport(month=adminMonth||chinaToday().slice(0,7),runI
  const note=node('p',source+(data.final_period?' 自然月已结束。':' 本月仍在统计中。')+
   (receipts?' 汇总包含线上登记与历史补录。':'')+(missing?' '+missing+'；金额和课时按已登记数值汇总。':'')+
   (data.details_truncated?' 明细按时间顺序最多显示前 1000 条，汇总包含全部记录。':''),'weekly-note');
- const enrollments=monthlyTable('招新明细',['时间','学生','入班班级 / 课程','招新实收','推荐教师','体验课教师','来源编号','经办人'],
+ const enrollments=monthlyTable('招新明细',['时间','学生','入班班级 / 课程','期初课时','招新实收','推荐教师','体验课教师','来源编号','经办人'],
   data.enrollments,'本月没有招新记录',item=>[monthlyRegistrationTime(item,adminMonth),monthlyRegistrationStudent(item),
-   item.class_name||'—',monthlyReceipt(item.amount_cents),item.recommended_teacher_name||'—',item.trial_teacher_name||'—',
+   item.class_name||'—',registrationHours(item.opening_units,item.gifted_units),monthlyReceipt(item.amount_cents),item.recommended_teacher_name||'—',item.trial_teacher_name||'—',
    item.source_ref||'—',item.actor_name||'—']);
  const renewals=monthlyTable('续费明细',['时间','学生','课程','续费课时','实收金额','成交单价','跟进老师','原因','来源编号','经办人'],
   data.renewals,'本月没有续费记录',item=>{
-   const units=node('td',item.units_added==null?'—':'+'+teacherLessonHours(item.units_added),'monthly-units');
+   const units=node('td',registrationHours(item.units_added,item.gifted_units),'monthly-units');
    return [monthlyRegistrationTime(item,adminMonth),monthlyRegistrationStudent(item),item.course_name||'—',units,
     monthlyReceipt(item.amount_cents),item.unit_price_cents==null?'—':monthlyReceipt(item.unit_price_cents)+' / 课时',
     item.followup_teacher_name||'—',item.reason||'—',item.source_ref||'—',item.actor_name||'—'];
