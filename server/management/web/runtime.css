@@ -1212,6 +1212,7 @@
   padding: 0; border-radius: 12px; font-size: 1.75rem; line-height: 1;
 }
 .workbench-page-back[hidden] { display: none; }
+.workbench-nav-home[hidden] { display: none; }
 .login-password-row { display: grid; grid-template-columns: minmax(0,1fr) auto; align-items: end; gap: 8px; }
 .runtime-workbench .login .login-password-toggle { min-inline-size: 5rem; width: auto; margin-block-end: 17px; padding-inline: 8px; font-size: .875rem; }
 .workbench-nav-controls .workbench-menu-link.secondary { width: auto; border: 1px solid var(--workspace-control-edge); padding: 6px 10px; }
@@ -1292,6 +1293,11 @@
   .workbench-record-cards td .workbench-record-label { display: block; font-size: .8125rem; color: var(--teacher-muted); margin-block-end: 2px; }
   .workbench-record-cards :is(.directory-actions,.roster-operation) { min-width: 0; }
   .workbench-record-cards :is(.directory-actions,.roster-operation) button { max-width: 100%; margin: 3px 6px 0 0; white-space: normal; }
+}
+@media (max-width: 359px) {
+  .has-workbench-navigation .workbench-tabbar:has(.workbench-tab:nth-child(5)) .workbench-tab {
+    padding-inline: 2px; font-size: .75rem;
+  }
 }
 @media (max-width: 359px) {
   .runtime-workbench .directory-tabs { grid-template-columns: repeat(2,minmax(0,1fr)); }

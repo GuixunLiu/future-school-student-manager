@@ -52,7 +52,7 @@ function teacherWeekStrip(selected){
 function teacherFilingPreview(){
  const panel=workSection('工作填报');
  panel.classList.add('teacher-filing-preview');
- panel.append(button('查看填报',()=>openWorkbenchPage(workbenchDashboard),'secondary'));
+ panel.append(button('查看填报',()=>goWorkbenchSection('reports-entry'),'secondary'));
  const list=node('ul',undefined,'workbench-task-list');
  panel.append(list);
  api('/v1/workbench?date='+encodeURIComponent(chinaToday())).then(data=>{
@@ -96,7 +96,7 @@ async function teacherDashboard(day=teacherDay||chinaToday()){
  workbenchOverview({date:teacherDay,dateControls:controls,sidePanel:teacherFilingPreview(),
   loadLessons:()=>data.items.map(lesson=>({...lesson,teacher_name:lesson.teacher_name||name})),
   inspect:lesson=>teacherLesson(lesson.id),balanceEndpoint:'/v1/teacher/students',
-  shortcuts:['students','reports-entry','my-fees'],
+  shortcuts:['students','my-fees','payroll'],
  });
 }
 async function teacherLesson(lessonId,originPanel=null){
@@ -114,7 +114,7 @@ async function teacherLesson(lessonId,originPanel=null){
  meta.append(node('p',[time,summary?.course_name].filter(Boolean).join(' · ')));
  if(lesson.state!=='scheduled')meta.append(node('span','已取消','badge lesson-cancelled'));
  if(lesson.annual_fee_class)meta.append(node('span','年费班 · 只记出勤','badge'));
- copy.append(button('返回课堂列表',()=>openWorkbenchPage(()=>teacherDashboard(teacherDay)),'teacher-hero-back'),
+ copy.append(button('返回课堂列表',()=>returnFromWorkbenchDetail(()=>teacherDashboard(teacherDay)),'teacher-hero-back'),
   node('h1',title),meta);
  const actions=node('div',undefined,'toolbar teacher-actions');
  const refresh=button('刷新名单',async()=>{

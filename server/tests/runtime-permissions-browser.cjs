@@ -20,6 +20,10 @@ async function scenario(browser,role){
   {id:'ongoing',class_name:'虚构在上课班',course_name:'虚构编程课',teacher_names:'虚构任课教师',state:'scheduled',starts_at:now-1800,ends_at:now+1800,expected_count:8,arrived_count:7},
   {id:'later',class_name:'虚构稍后开课班',course_name:'虚构数学课',teacher_names:'虚构任课教师',state:'scheduled',starts_at:now+3600,ends_at:now+5400,expected_count:4,arrived_count:0},
  ];
+ const teacherLessonDate='2026-11-17';
+ const teacherLessonItem={...campusLessons[0],id:'teacher-lesson',class_name:'虚构教师签到课',
+  starts_at:Date.parse(teacherLessonDate+'T10:00:00+08:00')/1000,ends_at:Date.parse(teacherLessonDate+'T11:30:00+08:00')/1000};
+ const registration={month:'2026-11',campuses:campus,enrollments:[],renewals:[],summary:{pending_enrollment_bonuses:0}};
  const snapshot={start:'2026-10-01',end:'2026-10-31',total_cents:900,items:[{display_name:'虚构教师',total_cents:900,lessons:[{starts_at:1791000000,class_name:'虚构班',duration_minutes:90,arrived_count:3,rate_cents:300,total_cents:900}]}]};
  page.on('pageerror',error=>errors.push(error.message));
  await page.route(origin+'/**',async route=>{
@@ -45,7 +49,7 @@ async function scenario(browser,role){
     {...identity,campus_id:'south',campus_name:'虚构南校区'}:identity,
    '/v1/admin/students':{items:[{id:'s',name:'虚构学生',external_ref:'fiction-student',active:true,class_ids:['c'],class_names:['虚构班'],balance_units:units,balance_revision:1}]},
    '/v1/admin/classes':{items:[{id:'c',name:'虚构班',course_id:'co',campus_id:'north',course_name:'虚构课程',course_active:true}]},
-   '/v1/admin/teachers':{items:[]},
+   '/v1/admin/teachers':{items:role==='campus'?[{id:'t',display_name:'虚构教师',active:true}]:[]},
    '/v1/admin/lessons':{items:campusLessons,server_time:now},
    '/v1/admin/lessons/ongoing':{lesson:campusLessons[0],students:[]},
    '/v1/admin/courses':{items:[{id:'co',name:'虚构课程',content:'虚构内容',active:true,unit_price_cents:2000,class_count:1}]},
@@ -59,6 +63,8 @@ async function scenario(browser,role){
    '/v1/admin/reports/monthly':{month:'2026-11',month_start:'2026-11-01',month_end:'2026-11-30',generated_at:1,final_period:false,enrollments:[],renewals:[],overall:{new_students:0,renewal_students:0,renewal_events:0,renewal_units:0,renewal_amount_cents:0}},
    '/v1/admin/report-runs':{items:[]},
    '/v1/workbench':{tasks:[],progress:[],records:role==='teacher'?[{id:'training',kind:'training',title:'示例培训材料',period_key:'2026-11-09',author:'虚构操作员',campus_name:'虚构南校区',status:'draft'}]:[]},
+   '/v1/workbench/enrollment':registration,
+   '/v1/workbench/registration-options':{campuses:campus},
    '/v1/workbench/forms':{kind:'training',period:'2026-11-09',editable:true,status:'draft',deadline:null,teacher_options:[],rows:[{}],
     form:{title:'培训记录',fields:[{key:'progress',label:'培训内容',type:'text'}],repeated:true,pictures:false}},
    '/v1/admin/class-requests':{items:[]},
@@ -67,7 +73,9 @@ async function scenario(browser,role){
    '/v1/teacher/class-requests':{items:[]},
    '/v1/fee-reviews':{campuses:campus,items:[{id:'review',campus_name:'虚构北校区',period:'month',period_start:'2026-10-01',status:reviewStatus,version:1,reason:'虚构月度审核'}]},
    '/v1/fee-reviews/review':{version:1,snapshot},
-   '/v1/teacher/lessons':{date:'2026-11-16',items:[]},
+   '/v1/teacher/lessons':{date:new URL(request.url()).searchParams.get('date'),items:
+    new URL(request.url()).searchParams.get('date')===teacherLessonDate?[teacherLessonItem]:[]},
+   '/v1/teacher/lessons/teacher-lesson':{lesson:teacherLessonItem,students:[]},
    '/v1/teacher/students':{items:role==='teacher'?teacherRoster:[student]},
    '/v1/teacher/students/s/class-options':{student:{name:'虚构学生',version:2,balance_units:3500},deductions:[],
     classes:[{id:'advanced',name:'虚构进阶班',course_name:'虚构课程'}]},
@@ -85,6 +93,10 @@ async function scenario(browser,role){
   return route.fulfill({status:404,body:''});
  });
  try{
+  const confirmAction=(control,accept)=>Promise.all([
+   page.waitForEvent('dialog').then(dialog=>accept?dialog.accept():dialog.dismiss()),
+   control.click(),
+  ]);
   const openFeature=async name=>{
    await page.getByRole('button',{name:'功能菜单',exact:true}).click();
    await page.getByRole('searchbox',{name:'搜索功能'}).fill(name);
@@ -152,11 +164,29 @@ async function scenario(browser,role){
     await page.screenshot({path:path.join(process.env.WORKBENCH_SCREENSHOTS,'records-desktop.png')});
     await page.setViewportSize({width:390,height:844});
    }
+   const directoryTabs=page.getByRole('navigation',{name:'基础资料视图'});
+   assert.equal(await page.getByRole('button',{name:'新建班级',exact:true}).count(),0);
+   await directoryTabs.getByRole('button',{name:'班级管理'}).click();
+   await page.getByRole('button',{name:'新建班级',exact:true}).waitFor();
+   assert.equal(await page.getByRole('button',{name:'新建课程',exact:true}).count(),0);
+   await directoryTabs.getByRole('button',{name:'课程管理'}).click();
+   await page.getByRole('button',{name:'新建课程',exact:true}).waitFor();
+   assert.equal(await page.getByRole('button',{name:'新建班级',exact:true}).count(),0);
    await page.getByRole('button',{name:'返回上一页'}).click();
    await page.getByRole('heading',{name:'今日工作台'}).waitFor();
    await page.goForward();
    await page.getByRole('heading',{name:'学生、课程与班级管理'}).waitFor();
+   assert.equal(await directoryTabs.getByRole('button',{name:'课程管理'}).getAttribute('aria-pressed'),'true');
    await tabs.getByRole('button',{name:'首页',exact:true}).click();
+   await page.getByRole('heading',{name:'今日工作台'}).waitFor();
+   await page.getByRole('button',{name:'纳新登记',exact:true}).click();
+   await page.getByRole('heading',{name:'纳新登记',exact:true}).waitFor();
+   const newStudent=page.locator('main .enrollment-form').getByLabel('学生姓名',{exact:true});
+   await newStudent.fill('虚构未登记学生');
+   const home=tabs.getByRole('button',{name:'首页',exact:true});
+   await confirmAction(home,false);
+   assert.equal(await newStudent.inputValue(),'虚构未登记学生');
+   await confirmAction(home,true);
    await page.getByRole('heading',{name:'今日工作台'}).waitFor();
    assert.deepEqual(writes,[]);
   }
@@ -176,7 +206,24 @@ async function scenario(browser,role){
    assert.equal(await lowHours.evaluate(button=>document.activeElement===button),true);
    assert.deepEqual(writes,[]);
    const tabs=page.getByRole('navigation',{name:'常用页面'});
+   await page.locator('#teacher-date-options summary').click();
+   await page.getByLabel('课堂日期',{exact:true}).fill(teacherLessonDate);
+   await page.getByRole('button',{name:'查看课堂',exact:true}).click();
+   await page.getByRole('button',{name:'查看虚构教师签到课签到',exact:true}).click();
+   await page.getByRole('heading',{name:'虚构教师签到课',exact:true}).waitFor();
+   await page.getByRole('button',{name:'返回上一页'}).click();
+   await page.getByRole('button',{name:'查看虚构教师签到课签到',exact:true}).waitFor();
+   assert.equal(await page.locator('#teacher-date-input').inputValue(),teacherLessonDate);
+   await page.goForward();
+   await page.getByRole('heading',{name:'虚构教师签到课',exact:true}).waitFor();
+   await page.getByRole('button',{name:'返回课堂列表'}).click();
+   await page.getByRole('button',{name:'查看虚构教师签到课签到',exact:true}).waitFor();
    await tabs.getByRole('button',{name:'填报',exact:true}).click();
+   await page.getByLabel('选择日期', {exact:true}).fill('2026-11-19');
+   await page.getByRole('button',{name:'查看当周和当月',exact:true}).click();
+   await page.waitForFunction(()=>!document.querySelector('.workbench-filter button').disabled);
+   const authorFilter=page.getByLabel('提交人',{exact:true});
+   await authorFilter.fill('虚构操作员');
    const materials=page.locator('.workbench-record-cards').filter({hasText:'示例培训材料'});
    await materials.getByRole('button',{name:'查看',exact:true}).click();
    const draft=page.getByRole('textbox',{name:'培训内容'});
@@ -184,12 +231,19 @@ async function scenario(browser,role){
    await page.getByRole('button',{name:'保存草稿',exact:true}).click();
    await page.getByRole('alert').filter({hasText:'虚构保存冲突，请保留输入并重试。'}).waitFor();
    assert.equal(await draft.inputValue(),'待保存的培训记录');
-   const reminders=tabs.getByRole('button',{name:'提醒',exact:true});
-   page.once('dialog',dialog=>dialog.dismiss());
-   await reminders.click();
+   await confirmAction(page.getByRole('button',{name:'返回上一页'}),false);
+   await page.waitForFunction(()=>history.state?.workbench?.detail===true);
    assert.equal(await draft.inputValue(),'待保存的培训记录');
-   page.once('dialog',dialog=>dialog.accept());
-   await reminders.click();
+   await confirmAction(page.getByRole('button',{name:'返回工作填报'}),true);
+   await page.getByRole('heading',{name:'工作填报',exact:true}).waitFor();
+   assert.equal(await page.getByLabel('选择日期', {exact:true}).inputValue(),'2026-11-19');
+   assert.equal(await authorFilter.inputValue(),'虚构操作员');
+   await materials.getByRole('button',{name:'查看',exact:true}).click();
+   await draft.fill('待保存的培训记录');
+   const reminders=tabs.getByRole('button',{name:'提醒',exact:true});
+   await confirmAction(reminders,false);
+   assert.equal(await draft.inputValue(),'待保存的培训记录');
+   await confirmAction(reminders,true);
    await page.getByRole('heading',{name:'消息提醒',exact:true}).waitFor();
    assert.deepEqual(writes,[]);
    await openFeature('我的学生');
@@ -208,13 +262,27 @@ async function scenario(browser,role){
    return;
   }
   if(role==='reviewer'){
+   const tabs=page.getByRole('navigation',{name:'常用页面'});
+   await page.setViewportSize({width:320,height:780});
+   assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth),320);
+   await tabs.getByRole('button',{name:'纳新续费',exact:true}).click();
+   await page.getByRole('heading',{name:'纳新和续费月度看板',exact:true}).waitFor();
+   await page.getByLabel('校区',{exact:true}).selectOption('south');
+   await page.getByRole('button',{name:'续费登记',exact:true}).click();
+   await page.getByRole('heading',{name:'续费登记',exact:true}).waitFor();
+   await page.getByRole('button',{name:'返回上一页'}).click();
+   await page.getByRole('heading',{name:'纳新和续费月度看板',exact:true}).waitFor();
+   assert.equal(await page.getByLabel('校区',{exact:true}).inputValue(),'south');
    await openFeature('工资明细与发放');
    await page.getByRole('button',{name:'核对并发放工资',exact:true}).click();
    await page.getByLabel('虚构教师 工资调整',{exact:true}).fill('2');
+   await confirmAction(tabs.getByRole('button',{name:'首页',exact:true}),false);
+   assert.equal(await page.getByLabel('虚构教师 工资调整',{exact:true}).inputValue(),'2');
    await page.getByLabel('虚构教师 调整说明',{exact:true}).fill('虚构奖金');
    await page.getByLabel('已核对本月课时费、纳新和续费奖励、调整金额及收件人',{exact:true}).check();
    await page.getByRole('button',{name:'确认发放工资单',exact:true}).click();
    await page.getByText('工资单已发放',{exact:true}).waitFor();
+   await page.getByRole('heading',{name:'工资明细',exact:true}).waitFor();
    assert.equal(writes[0].path,'/v1/payroll');
    assert.deepEqual(writes[0].body.adjustments,[{teacher_id:'t',cents:200,reason:'虚构奖金'}]);
    assert.deepEqual(errors,[]);
@@ -319,11 +387,14 @@ async function scenario(browser,role){
    assert.equal(requests.includes('/v1/admin/report-runs'),false);
    if(role==='dual'){
     await page.evaluate(()=>dashboard());
-    await page.getByRole('button',{name:'功能菜单',exact:true}).click();
+    const account=page.getByLabel(/账号菜单/);
+    await account.click();
     await page.getByRole('button',{name:'切换身份',exact:true}).click();
     await page.getByRole('dialog').getByRole('button',{name:'教师',exact:true}).click();
     await page.getByRole('button',{name:'功能菜单',exact:true}).click();
     await page.locator('.workbench-scope').getByText('虚构南校区',{exact:true}).waitFor();
+    await page.keyboard.press('Escape');
+    await account.click();
     await page.getByRole('button',{name:'切换身份',exact:true}).click();
     await page.getByRole('dialog').getByRole('button',{name:'校区管理员',exact:true}).click();
     await page.getByRole('button',{name:'功能菜单',exact:true}).click();

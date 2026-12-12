@@ -42,11 +42,11 @@ async function adminAccountDashboard(receipt=null){
  const heading=node('div',undefined,'runtime-summary'),copy=node('div');
  copy.append(node('h1',readOnly?'账号信息':owner?'账号与校区':includeStaff?'账号管理':'教师账号管理'));
  const actions=node('div',undefined,'toolbar');
- actions.append(button('返回工作台',dashboard,'secondary'),button('学生与班级',()=>adminDirectoryDashboard(),'secondary'),
+ actions.append(workbenchHomeButton(),button('学生与班级',()=>goWorkbenchSection('directory'),'secondary'),
   button('刷新',()=>adminAccountDashboard(),'secondary'));
- if(hasStaffRole('account_admin')||ownerManagesOrganization())actions.append(button('身份设置',ownerStaffDashboard,'secondary'));
+ if(hasStaffRole('account_admin')||ownerManagesOrganization())actions.append(button('身份设置',()=>goWorkbenchSection('permissions'),'secondary'));
  if(hasStaffRole('account_admin')||ownerManagesOrganization()||(campus&&!usesOwnerDuties()))
-  actions.append(button('教师开户申请',()=>staffRequestDashboard('accounts'),'secondary'));
+  actions.append(button('教师开户申请',()=>goWorkbenchSection('account-requests'),'secondary'));
  if(!readOnly){
   if(!owner)actions.append(button('新建教师账号',openAccountCreate));
   if(!campus)actions.append(button('新建校区',openCampusCreate,'secondary'));

@@ -25,14 +25,18 @@ async function adminEnrollmentDashboard(receipt=null,workbenchDate=null,campusId
   await Promise.all([api('/v1/admin/classes'),api('/v1/admin/teachers')]);adminIdentity();
  const heading=node('div',undefined,'runtime-summary'),copy=node('div');copy.append(node('h1','纳新登记'),node('p','登记本校区新生并建立期初课时。录入后由绩效审核员核对纳新奖励。'));
  if(reviewer&&campusId)copy.append(node('p','当前办理校区 · '+options.campuses.find(campus=>campus.id===campusId).name));
- const actions=node('div',undefined,'toolbar');actions.append(button(reviewer?'返回纳新和续费看板':workbenchDate?'返回纳新和续费':'返回管理工作台',
-  reviewer?()=>monthlyRegistrationBoard(workbenchDate||chinaToday()):workbenchDate?()=>workbenchEnrollment(workbenchDate):dashboard,'secondary'),
-  button('续费登记',()=>adminRenewalDashboard(campusId,workbenchDate),'secondary'));
- if(!reviewer)actions.append(button('查看月报',()=>adminMonthlyReport(),'secondary'));
+ const previous=()=>adminEnrollmentDashboard(null,workbenchDate,campusId);
+ const actions=node('div',undefined,'toolbar');actions.append(workbenchHomeButton(),
+  button('续费登记',()=>goWorkbenchSection('renewal',{action:()=>adminRenewalDashboard(campusId,workbenchDate),previous}),'secondary'),
+  button(reviewer?'月度看板':'招新续费月报',()=>goWorkbenchSection(reviewer?'registration-month':'monthly',{
+   action:reviewer?()=>monthlyRegistrationBoard(workbenchDate||chinaToday()):undefined,previous,
+  }),'secondary'));
  heading.append(copy,actions);
  const sections=[heading];
  if(reviewer){
-  sections.push(reviewerRegistrationCampus(options.campuses,campusId,next=>adminEnrollmentDashboard(null,workbenchDate,next)));
+  sections.push(reviewerRegistrationCampus(options.campuses,campusId,next=>goWorkbenchSection('enrollment',{
+   action:()=>adminEnrollmentDashboard(null,workbenchDate,next),
+  })));
   if(!campusId){$('main').replaceChildren(...sections);return;}
  }
  if(receipt){const done=node('section',undefined,'panel enrollment-receipt'),receiptActions=node('div',undefined,'toolbar');done.append(node('h2','招新登记完成'),node('p',receipt.name+'（'+receipt.external_ref+'）已加入“'+receipt.class_name+'”，期初余额 '+teacherLessonHours(receipt.balance_units)+'。'),node('p','学生编号：'+receipt.student_id));
@@ -58,9 +62,11 @@ async function adminEnrollmentDashboard(receipt=null,workbenchDate=null,campusId
  const confirmation=node('label',undefined,'check renewal-confirmation enrollment-wide'),check=node('input');check.type='checkbox';check.required=true;confirmation.append(check,node('span','已核对学生、学号、入班班级、期初课时和来源编号'));form.append(confirmation);
  const hint=node('p','只建立学生当前班级，不回填历史签到，也不修改已生成课次的应到名单。期初欠课可填负数；本操作不记录金额。','hint enrollment-wide');form.append(hint);
  const submit=node('button','确认招新并入班');submit.type='submit';form.append(submit);panel.append(form);sections.push(panel);$('main').replaceChildren(...sections);
+ const clearDraft=trackWorkbenchForm(form);
  let previousPayload='',commandRef='';
  form.addEventListener('submit',async event=>{
-  event.preventDefault();const opening=lessonUnits(units.value),occurredAt=Math.floor(Date.parse(occurred.value+':00+08:00')/1000);
+  event.preventDefault();if(submit.disabled)return;
+  const opening=lessonUnits(units.value),occurredAt=Math.floor(Date.parse(occurred.value+':00+08:00')/1000);
   if(!Number.isInteger(opening)||opening < -1000000||opening>10000000){units.setCustomValidity('请输入允许范围内的课时，最小单位 '+(1/hourUnitScale())+' 课时');units.reportValidity();return;}units.setCustomValidity('');
   if(!Number.isFinite(occurredAt)){occurred.setCustomValidity('请选择有效的业务发生时间');occurred.reportValidity();return;}occurred.setCustomValidity('');
   const payload={class_id:classSelect.value,name:name.value.trim(),grade:grade.value.trim(),contact:contact.value.trim(),
@@ -69,9 +75,9 @@ async function adminEnrollmentDashboard(receipt=null,workbenchDate=null,campusId
    external_ref:external.value.trim(),opening_units:opening,occurred_at:occurredAt,source_ref:source.value.trim(),reason:reason.value.trim(),command_ref:''};
   if(!payload.name){name.setCustomValidity('请填写学生姓名');name.reportValidity();return;}name.setCustomValidity('');if(!payload.external_ref){external.setCustomValidity('请填写学生学号');external.reportValidity();return;}external.setCustomValidity('');
   if(!payload.source_ref){source.setCustomValidity('请填写业务来源编号');source.reportValidity();return;}source.setCustomValidity('');if(!payload.reason){reason.setCustomValidity('请填写入班说明');reason.reportValidity();return;}reason.setCustomValidity('');
-  const serialized=JSON.stringify({...payload,command_ref:undefined});if(serialized!==previousPayload){commandRef=runtimeRequestRef();previousPayload=serialized;}payload.command_ref=commandRef;submit.disabled=true;
-  try{const result=await api('/v1/admin/students',payload);await adminEnrollmentDashboard(result,workbenchDate,campusId);notify((result.duplicate?'该新生已登记，未重复建档。':'招新成功：')+result.name+' 已加入 '+result.class_name+'，期初 '+teacherLessonHours(result.balance_units));}
-  catch(error){showError(error);}finally{submit.disabled=false;}
+  const serialized=JSON.stringify({...payload,command_ref:undefined});if(serialized!==previousPayload){commandRef=runtimeRequestRef();previousPayload=serialized;}payload.command_ref=commandRef;submit.disabled=true;form.setAttribute('aria-busy','true');
+  try{const result=await api('/v1/admin/students',payload);clearDraft();await adminEnrollmentDashboard(result,workbenchDate,campusId);notify((result.duplicate?'该新生已登记，未重复建档。':'招新成功：')+result.name+' 已加入 '+result.class_name+'，期初 '+teacherLessonHours(result.balance_units));}
+  catch(error){showError(error);}finally{submit.disabled=false;form.removeAttribute('aria-busy');}
  });
  for(const input of [name,external,units,occurred,source,reason])input.addEventListener('input',()=>input.setCustomValidity(''));
 }

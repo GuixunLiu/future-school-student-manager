@@ -30,16 +30,21 @@ async function adminRenewalDashboard(reviewerCampusId=null,workbenchDate=null){
   adminStudents=data.items;adminClasses=classData.items;adminCourses=courseData.items;renewalTeachers=teacherData.items;
  }
  adminIdentity();
- const heading=node('div',undefined,'runtime-summary'),copy=node('div');copy.append(node('h1',reviewer?'续费登记':'管理员续费登记'),node('p','选择学生、续费课程并核对课时、实收金额和成交单价。服务器按最新余额累加；续费记录、课时流水、审计和家长通知任务同时保存。'));
+ const heading=node('div',undefined,'runtime-summary'),copy=node('div');copy.append(node('h1','续费登记'),node('p','先搜索学生，再选择续费课程，填写课时和实收金额。'));
  if(reviewer&&reviewerCampusId)copy.append(node('p','当前办理校区 · '+options.campuses.find(campus=>campus.id===reviewerCampusId).name));
- const actions=node('div',undefined,'toolbar');actions.append(button(reviewer?'返回纳新和续费看板':'返回管理工作台',
-  reviewer?()=>monthlyRegistrationBoard(workbenchDate||chinaToday()):()=>goWorkbenchSection('home'),'secondary'));
- if(reviewer||hasStaffRole('campus_admin'))actions.append(button('纳新登记',()=>adminEnrollmentDashboard(null,workbenchDate,reviewerCampusId),'secondary'));
- if(!reviewer)actions.append(button('查看月报',()=>adminMonthlyReport(),'secondary'));
+ const actions=node('div',undefined,'toolbar');actions.append(workbenchHomeButton());
+ if(reviewer||hasStaffRole('campus_admin'))actions.append(button('纳新登记',()=>goWorkbenchSection('enrollment',{
+  action:()=>adminEnrollmentDashboard(null,workbenchDate,reviewerCampusId),previous:()=>adminRenewalDashboard(reviewerCampusId,workbenchDate),
+ }),'secondary'));
+ actions.append(button(reviewer?'月度看板':'招新续费月报',()=>goWorkbenchSection(reviewer?'registration-month':'monthly',{
+  action:reviewer?()=>monthlyRegistrationBoard(workbenchDate||chinaToday()):undefined,previous:()=>adminRenewalDashboard(reviewerCampusId,workbenchDate),
+ }),'secondary'));
  actions.append(button('刷新',()=>adminRenewalDashboard(reviewerCampusId,workbenchDate),'secondary'));heading.append(copy,actions);
  const sections=[heading];
  if(reviewer){
-  sections.push(reviewerRegistrationCampus(options.campuses,reviewerCampusId,next=>adminRenewalDashboard(next,workbenchDate)));
+  sections.push(reviewerRegistrationCampus(options.campuses,reviewerCampusId,next=>goWorkbenchSection('renewal',{
+   action:()=>adminRenewalDashboard(next,workbenchDate),
+  })));
   if(!reviewerCampusId){$('main').replaceChildren(...sections);return;}
  }
  const filter=node('section',undefined,'panel teacher-filter'),label=node('label','搜索学生'),search=node('input');search.type='search';search.placeholder='姓名、学号或班级';search.setAttribute('aria-label','搜索续费学生');label.append(search);filter.append(label,node('p','仅显示在读学生。金额按元录入、按整数分保存；微信发送尚未启用，已绑定家长只会生成待发送任务。','weekly-note'));

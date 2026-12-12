@@ -18,9 +18,9 @@ function directoryReceipt(receipt){
  else if(receipt.kind==='course')panel.append(node('p',result.name+' · 标准单价 '+(result.unit_price_cents/100).toFixed(2)+' 元 / 课时 · '+(result.active?'启用':'已停用')),node('p','调价只影响后续默认报价；历史续费金额与成交单价快照保持不变。'));
  else {
   panel.append(node('p',result.name+' · '+result.course_name));
-  if(result.first_lesson_date)panel.append(button('查看首节课 · '+result.first_lesson_date,()=>{
-   adminScheduleView='daily';return adminScheduleDashboard(result.first_lesson_date);
-  },'secondary'));
+  if(result.first_lesson_date)panel.append(button('查看首节课 · '+result.first_lesson_date,()=>goWorkbenchSection('schedule',{
+   action:()=>{adminScheduleView='daily';return adminScheduleDashboard(result.first_lesson_date);},
+  }),'secondary'));
  }
  panel.append(node('p','历史签到、课时余额和课时流水均未改变，操作已记录审计。','hint'));return panel;
 }
@@ -33,14 +33,18 @@ async function adminDirectoryDashboard(view='students',receipt=null){
  const [studentData,classData,teacherData,courseData]=await Promise.all([api('/v1/admin/students'),api('/v1/admin/classes'),api('/v1/admin/teachers'),api('/v1/admin/courses')]);adminIdentity();const students=studentData.items,classes=classData.items,teachers=teacherData.items,courses=courseData.items;
  const heading=node('div',undefined,'runtime-summary'),copy=node('div');copy.append(node('h1',readOnly?'学生、课程与班级':'学生、课程与班级管理'));
  const actions=node('div',undefined,'toolbar');
- actions.append(button('返回工作台',()=>goWorkbenchSection('home'),'secondary workbench-desktop-home'),button('刷新',()=>adminDirectoryDashboard(view),'secondary'));
+ actions.append(workbenchHomeButton(),button('刷新',()=>adminDirectoryDashboard(view),'secondary'));
  if(!readOnly){
-  if(hasStaffRole('campus_admin'))actions.append(button('纳新登记',()=>adminEnrollmentDashboard(),'secondary'));
-  actions.append(button('新建班级',()=>openDirectoryClass(null,courses,teachers)));
-  if(canCreateCourse)actions.append(button('新建课程',()=>openDirectoryCourse(null),'secondary'));
+  if(view==='students'&&hasStaffRole('campus_admin'))actions.append(button('纳新登记',()=>goWorkbenchSection('enrollment')));
+  if(view==='classes')actions.append(button('新建班级',()=>openDirectoryClass(null,courses,teachers)));
+  if(view==='courses'&&canCreateCourse)actions.append(button('新建课程',()=>openDirectoryCourse(null)));
  }
  heading.append(copy,actions);
- const tabs=node('nav',undefined,'directory-tabs');tabs.setAttribute('aria-label','基础资料视图');for(const [key,label] of [['students','学生档案'],['courses','课程管理'],['classes','班级管理'],['teachers','任课关系']]){const tab=button(label,()=>adminDirectoryDashboard(key),key===view?'':'secondary');tab.setAttribute('aria-pressed',String(key===view));tab.dataset.view=key;tabs.append(tab);}
+ const tabs=node('nav',undefined,'directory-tabs');tabs.setAttribute('aria-label','基础资料视图');
+ for(const [key,label] of [['students','学生档案'],['classes','班级管理'],['courses','课程管理'],['teachers','任课关系']]){
+  const tab=button(label,()=>{if(key!==view)return goWorkbenchSection('directory',{action:()=>adminDirectoryDashboard(key)});},key===view?'':'secondary');
+  tab.setAttribute('aria-pressed',String(key===view));tab.dataset.view=key;tabs.append(tab);
+ }
  const filter=node('section',undefined,'panel directory-filter'),label=node('label','搜索'),search=node('input');search.type='search';search.placeholder=view==='students'?'姓名、学号或班级':view==='courses'?'课程名称或内容':view==='classes'?'班级、课程或教师':'班级或教师';search.setAttribute('aria-label','搜索基础资料');label.append(search);filter.append(label);
  const content=node('section',undefined,'panel directory-panel'),sections=[heading];const done=directoryReceipt(receipt);if(done)sections.push(done);sections.push(tabs,filter,content);
  function render(){const query=search.value.trim().toLowerCase();content.replaceChildren();if(view==='students'){

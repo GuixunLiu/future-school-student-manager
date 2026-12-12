@@ -149,8 +149,12 @@ function managementIdentity(){
  avatar.setAttribute('aria-hidden','true');
  summary.append(avatar,node('span',[name,role].filter(Boolean).join(' · '),'workbench-account-name'));
  const controls=node('div',undefined,'workbench-account-actions');
- controls.append(button('个人资料',()=>goWorkbenchSection('profile',{close:()=>{account.open=false;}}),'secondary profile-open'),
-  button('退出',()=>{if(confirmWorkbenchLeave())return logout();},'secondary'));
+ controls.append(button('个人资料',()=>goWorkbenchSection('profile',{close:()=>{account.open=false;}}),'secondary profile-open'));
+ if(availableWorkbenchRoles().length>1)controls.append(button('切换身份',()=>{
+  if(!confirmWorkbenchLeave())return;
+  account.open=false;chooseWorkbenchRole(true);
+ },'secondary'));
+ controls.append(button('退出',()=>{if(confirmWorkbenchLeave())return logout();},'secondary'));
  account.append(summary,controls);$('identity').replaceChildren(account);
 }
 
@@ -159,7 +163,7 @@ async function personalProfilePage(){
  const profile=await api('/v1/me/profile');
  if(!session||session!==token)return;
  const heading=campusHeading('个人资料','登录账号 '+profile.login+' · 登记姓名 '+profile.registered_name);
- heading.append(button('返回工作台',()=>openWorkbenchPage(openWorkbenchHome),'secondary'));
+ heading.append(workbenchHomeButton());
  const layout=node('div',undefined,'personal-profile-layout');
  const details=node('section',undefined,'panel personal-profile-panel'),detailsForm=node('form');
  details.append(node('h2','基本资料'),detailsForm);
@@ -216,7 +220,7 @@ async function deviceDashboard(){
  copy.append(node('h1',readOnly?'平板设备':'平板设备管理'));
  if(!readOnly)copy.append(node('p','开通码 15 分钟内有效，只在生成时显示一次。'));
  const actions=node('div',undefined,'toolbar');
- actions.append(button('返回工作台',dashboard,'secondary'),button('刷新',deviceDashboard,'secondary'));
+ actions.append(workbenchHomeButton(),button('刷新',deviceDashboard,'secondary'));
  if(!readOnly)actions.append(button('开通新平板',openEnrollment));
  heading.append(copy,actions);
  const list=node('section',undefined,'device-list');
@@ -283,32 +287,35 @@ function workbenchSections(){
  const teacher=hasStaffRole('teacher'),reviewer=hasStaffRole('performance_reviewer');
  const manage=owner||campus||accounts||hasStaffRole('admin'),staff=owner||campus||accounts;
  const sections=[];
- function section(title,entries){
+ function section(title,icon,entries){
   const available=entries.filter(Boolean).map(([id,label,description,action,keywords=''])=>({id,label,description,action,keywords}));
-  if(available.length)sections.push({title,entries:available});
+  if(available.length)sections.push({title,icon,entries:available});
  }
- section('教学与签到',[
-  teacher&&['classroom','我的课堂','看课表、给学生签到或临时调班',()=>teacherDashboard(),'补课 请假 人脸签到 录入人脸'],
+ section('教学与签到','▤',[
   manage&&['schedule',owner?'课表':'课表管理',owner?'按日查看各班课次':'排课、改期与安排代课',()=>adminScheduleDashboard(),'临时调课 调整教师 停课 课程时间'],
   staff&&['substitute','跨校区代课申请','发起或跟进跨校区代课',()=>staffRequestDashboard('cross')],
  ]);
- section('学生与班级',[
+ section('学生与班级','▦',[
   teacher&&['students','我的学生','查看任教班级名单与学生课时',teacherStudentsDashboard,'新生 录入学生 剩余课时 人脸档案'],
   teacher&&identity.wechat_teacher_review_enabled&&['parent-applications','家长绑定申请','核实任教班级的监护人申请',teacherWechatApplications,'微信 我的孩子 审核'],
   manage&&['directory','学生与班级','查学生档案、班级和课程',adminDirectoryDashboard,'建班 新建课程 设置任课 退班 学籍'],
   campus&&['long-absences','长期不来学生','审核教师申请、查看名单和恢复上课',()=>studentLongAbsenceDashboard(true),'停课 暂停 恢复活跃'],
   teacher&&['my-transfers','我的调班申请','跟进本人提交的转班与升级申请',()=>staffRequestDashboard('teacher')],
+  teacher&&['my-long-absences','我的长期不来申请','查看本人提交的长期不来申请',()=>studentLongAbsenceDashboard(false),'停课 暂停'],
   staff&&['transfer-requests','学生调班申请','处理校区转班与升级申请',()=>staffRequestDashboard('class')],
-  (campus||reviewer)&&['enrollment','纳新登记','登记新生及推荐、体验课教师',adminEnrollmentDashboard,'招生 纳新奖励'],
-  ((manage&&!owner)||reviewer)&&['renewal','续费登记','为已有学生登记续费',adminRenewalDashboard,'缴费 收费 充值'],
  ]);
- section('填报与考核',[
-  (staff||teacher||reviewer)&&['reports-entry',staff&&!teacher&&!reviewer?'查看填报':'工作提交','周报、月报与工作反馈',()=>workbenchDashboard(),'截图反馈 填报设置 校区填报负责人'],
-  reviewer&&['weekly-plan-leads','周计划负责人','指定各校区的周计划填报人',()=>workbenchWeeklyPlanLeads(chinaToday()),'校区负责人 设置 指定'],
+ section('纳新与续费','▥',[
+  (campus||reviewer)&&['enrollment','纳新登记','登记新生及推荐、体验课教师',adminEnrollmentDashboard,'招生 招新 纳新奖励'],
+  ((manage&&!owner)||reviewer)&&['renewal','续费登记','为已有学生登记续费',adminRenewalDashboard,'缴费 收费 充值'],
   reviewer&&['registration-month','纳新和续费看板','按月、按校区查看纳新、续费与奖励',()=>monthlyRegistrationBoard(),'报名 续费 招新 奖励'],
+  manage&&['monthly','招新续费月报','查看各月招新与续费汇总',()=>adminMonthlyReport()],
+ ]);
+ section('工作填报与考核','✓',[
+  (staff||teacher||reviewer)&&['reports-entry','工作填报','填写材料、审核和查看填报记录',()=>workbenchDashboard(),'工作提交 周报 月报 月计划 截图反馈 填报设置 校区填报负责人'],
+  reviewer&&['weekly-plan-leads','周计划负责人','指定各校区的周计划填报人',()=>workbenchWeeklyPlanLeads(chinaToday()),'校区负责人 设置 指定'],
   (teacher||campus||reviewer||owner)&&['kpi','KPI 考核结果',reviewer?'上传、发布和查看各月 KPI':'查看各月 KPI 结果',()=>workbenchKpi(chinaToday()),'绩效分数 历史KPI Excel 榜单'],
  ]);
- section('课时与工资',[
+ section('课时与工资','◷',[
   teacher&&['my-fees','我的课时费','查本人每周或每月课时费',()=>teachingFeesDashboard(false)],
   manage&&['all-fees','教师课时费','查询教师的课时费明细',()=>teachingFeesDashboard(true)],
   (staff||reviewer)&&['review','课时费审核','按校区和周期核对课时费',feeReviewDashboard],
@@ -317,14 +324,14 @@ function workbenchSections(){
   (teacher||owner||campus||reviewer)&&['payroll',reviewer?'工资明细与发放':owner?'工资明细':'我的工资单',
    reviewer?'核对并发放工资':'查看已发放的工资单',()=>payrollDashboard(),'薪资 结算'],
  ]);
- section('统计报表',[
+ section('出勤统计','▥',[
   teacher&&['my-attendance','我的到课率','按周查看本人课堂出勤',()=>teacherWeeklyReport()],
   (staff||reviewer)&&['attendance','教师到课率','按周或按月查看教师出勤',()=>staffPerformanceDashboard(),'应到 实到'],
   manage&&['weekly',campus?'校区周报':'全校周报','查看各周出勤汇总',()=>adminWeeklyReport()],
-  manage&&['monthly','招新续费月报','查看各月招新与续费汇总',()=>adminMonthlyReport()],
  ]);
- section('账号与设备',[
+ section('账号与设备','⚙',[
   manage&&['accounts',ownerManagesOrganization()?'账号与校区':owner?'账号信息':'账号管理',ownerManagesOrganization()?'管理账号、校区与身份':'查看人员账号',adminAccountDashboard,'创建教师 创建校区 设置权限'],
+  (accounts||ownerManagesOrganization()||(campus&&!usesOwnerDuties()))&&['account-requests','教师开户申请','查看和处理教师开户申请',()=>staffRequestDashboard('accounts')],
   (owner||accounts)&&['permissions',owner&&!ownerManagesOrganization()?'身份与操作记录':'管理权限','查看身份分配与操作记录',ownerStaffDashboard],
   manage&&['devices',owner?'平板设备':'平板设备管理',owner?'查看平板使用状态':'开通平板、生成一次性开通码',deviceDashboard,owner?'签到设备':'注册平板 设备管理 激活码 换绑'],
   manage&&!owner&&['faces','人脸档案','查看学生人脸档案的录入状态',adminFaceDashboard,'重新录入人脸'],
@@ -332,15 +339,13 @@ function workbenchSections(){
  return sections;
 }
 
-let navigationIdentity=null,resetWorkbenchDrawer=null,dashboardClock,activeWorkbenchView=null,workbenchRoute=null;
+let navigationIdentity=null,resetWorkbenchDrawer=null,dashboardClock,workbenchRoute=null;
 const workbenchMobile=matchMedia('(max-width: 879px)');
-const workbenchSectionIcons=['▤','▦','✓','◷','▥','⚙'];
-async function openWorkbenchPage(action,entryId){
+async function openWorkbenchPage(action){
  const headingBefore=$('main').querySelector('h1');
  await action();
  const heading=$('main').querySelector('h1');
  if(heading&&heading!==headingBefore){
-  activeWorkbenchView=entryId?{id:entryId,title:heading.textContent}:null;
   updateWorkbenchLocation();
   heading.tabIndex=-1;
   heading.focus();
@@ -351,24 +356,56 @@ function focusWorkbenchContent(){
  target.tabIndex=-1;target.focus();
 }
 function confirmWorkbenchLeave(){
- if($('main').querySelector('.workbench-form[aria-busy="true"]')){notify('正在保存，请稍候。');return false;}
- return !$('main').querySelector('[data-workbench-draft="dirty"]')||window.confirm('这份填报有未保存的更改。要离开此页吗？');
+ if($('main').querySelector('form[aria-busy="true"]')){notify('正在保存，请稍候。');return false;}
+ return !$('main').querySelector('[data-workbench-draft="dirty"]')||window.confirm('此页有未保存的更改。要离开吗？');
 }
-function workbenchRouteState(context,id,index){
- return {scope:context.scope,id,index};
+function trackWorkbenchForm(form){
+ const fields=[...form.elements].filter(field=>field.matches('input,select,textarea'));
+ const snapshot=()=>JSON.stringify(fields.map(field=>field.type==='checkbox'||field.type==='radio'?field.checked:field.value));
+ let saved=snapshot();
+ const update=()=>{form.dataset.workbenchDraft=snapshot()===saved?'clean':'dirty';};
+ form.addEventListener('input',update);form.addEventListener('change',update);
+ return ()=>{saved=snapshot();update();};
 }
-async function goWorkbenchSection(id,{close,restore}={}){
+function workbenchRouteState(context,id,index,detail=false){
+ return {scope:context.scope,id,index,detail};
+}
+function workbenchHomeButton(){return button('返回工作台',()=>goWorkbenchSection('home'),'secondary workbench-desktop-home');}
+function openWorkbenchDetail(action,{section=workbenchRoute?.state.id,previous}={}){
+ return goWorkbenchSection(section,{action,previous,detail:true});
+}
+function returnFromWorkbenchDetail(fallback,{refreshPrevious}={}){
+ const context=workbenchRoute;
+ if(context?.state.detail){
+  if(refreshPrevious)context.visits.set(context.state.index-1,refreshPrevious);
+  return history.back();
+ }
+ if(confirmWorkbenchLeave())return openWorkbenchPage(fallback);
+}
+function rememberWorkbenchPage(id,render){
+ const context=workbenchRoute;
+ if(context?.state.id===id)context.visits.set(context.state.index,render);
+}
+async function goWorkbenchSection(id,{close,restore,action,previous,detail=false}={}){
  const context=workbenchRoute,entry=context?.entries.get(id);
  if(!entry||context.opening||(!restore&&!confirmWorkbenchLeave()))return false;
+ const current=context.state;
+ const render=restore?context.visits.get(restore.index):action||entry.action;
+ if(!render)return false;
  context.opening=true;
  try{
   close?.();
-  await openWorkbenchPage(entry.action,id);
+  await openWorkbenchPage(render);
   if(context!==workbenchRoute)return false;
   if(restore)context.state=restore;
-  else if(context.state.id!==id){
-   context.state=workbenchRouteState(context,id,context.state.index+1);
-   history.pushState({workbench:context.state},'');
+  else{
+   if(previous)context.visits.set(current.index,previous);
+   if(detail||current.detail||current.id!==id){
+    context.state=workbenchRouteState(context,id,current.index+1,detail);
+    for(const index of context.visits.keys())if(index>current.index)context.visits.delete(index);
+    history.pushState({workbench:context.state},'');
+   }
+   context.visits.set(context.state.index,render);
   }
   updateWorkbenchLocation();
   return true;
@@ -396,7 +433,6 @@ function mountWorkbenchNavigation(){
  const nav=$('workbench-navigation'),topbar=$('workbench-topbar'),tabs=$('workbench-tabs');
  if(navigationIdentity===identity)return;
  resetWorkbenchDrawer?.();resetWorkbenchDrawer=null;
- activeWorkbenchView=null;
  navigationIdentity=identity;
  nav.hidden=topbar.hidden=tabs.hidden=!identity;
  $('workbench-skip').hidden=!identity;
@@ -408,7 +444,7 @@ function mountWorkbenchNavigation(){
  const reminderEntry={id:'reminders',label:'消息提醒',action:workbenchReminders};
  const routes=new Map([homeEntry,reminderEntry,{id:'profile',label:'个人资料',action:personalProfilePage},
   ...sections.flatMap(section=>section.entries)].map(entry=>[entry.id,entry]));
- workbenchRoute={scope:runtimeRequestRef(),entries:routes,opening:false};
+ workbenchRoute={scope:runtimeRequestRef(),entries:routes,opening:false,visits:new Map([[0,homeEntry.action]])};
  workbenchRoute.state=workbenchRouteState(workbenchRoute,'home',0);
  history.replaceState({workbench:workbenchRoute.state},'');
  const home=workbenchLink(homeEntry,leaveMenu);
@@ -435,9 +471,9 @@ function mountWorkbenchNavigation(){
  search.autocomplete='off';searchLabel.append(search);
  const results=node('div',undefined,'workbench-menu-groups'),empty=node('p','没有匹配的功能，试试其他关键词。','workbench-menu-empty');
  empty.setAttribute('role','status');empty.hidden=true;
- const groupNodes=sections.map(({title,entries},index)=>{
+ const groupNodes=sections.map(({title,icon,entries},index)=>{
   const group=node('details',undefined,'workbench-menu-group'),list=node('ul'),label=node('summary');
-  label.append(workbenchIcon(workbenchSectionIcons[index]),node('span',title));group.open=index<2;
+  label.append(workbenchIcon(icon),node('span',title));group.open=index<2;
   const links=entries.map(entry=>{
    const row=node('li');row.append(workbenchLink(entry,leaveMenu));list.append(row);
    return {row,text:[title,entry.label,entry.description,entry.keywords].join(' ').toLocaleLowerCase()};
@@ -448,6 +484,8 @@ function mountWorkbenchNavigation(){
  let drawerOpen=false,searching=false;
  const filter=()=>{
   const terms=search.value.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean);
+  const homeTerms=hasStaffRole('teacher')?'今日工作台 首页 我的课堂 课程 课表 签到 人脸 请假 临时调班':'今日工作台 首页';
+  home.hidden=!terms.every(term=>homeTerms.includes(term));
   for(const item of groupNodes){
    const {group,links}=item;
    if(terms.length&&!searching)item.wasOpen=group.open;
@@ -457,7 +495,7 @@ function mountWorkbenchNavigation(){
    else if(searching)group.open=item.wasOpen;
   }
   searching=Boolean(terms.length);
-  empty.hidden=groupNodes.some(({group})=>!group.hidden);
+  empty.hidden=!home.hidden||groupNodes.some(({group})=>!group.hidden);
  };
  function setDrawer(open,restoreFocus=false){
   drawerOpen=workbenchMobile.matches&&open;
@@ -485,18 +523,15 @@ function mountWorkbenchNavigation(){
  };
  const controls=node('div',undefined,'workbench-nav-controls');
  const reminders=workbenchLink(reminderEntry,leaveMenu);reminders.classList.add('secondary');controls.append(reminders);
- if(availableWorkbenchRoles().length>1)controls.append(button('切换身份',()=>{
-  if(confirmWorkbenchLeave()){setDrawer(false);chooseWorkbenchRole(true);}
- },'secondary'));
  home.prepend(workbenchIcon('▦'));
  panel.append(home,searchLabel,results,empty);nav.append(brand,node('div',campus,'workbench-scope'),panel,controls);
  const shortcuts={
   teacher:[['students','学生','♙'],['reports-entry','填报','▤']],
-  performance_reviewer:[['review','审核','✓'],['registration-month','纳新续费','▥']],
+  performance_reviewer:[['review','课时费','✓'],['reports-entry','填报','▤'],['registration-month','纳新续费','▥']],
   owner:[['weekly','报表','▥'],['accounts','账号','♙']],
   account_admin:[['accounts','账号','♙'],['devices','设备','▣']],
  }[workbenchRole]||[['schedule','课表','▦'],['directory','教务','▤']];
- for(const [key,label,symbol] of [['home','首页','⌂'],...shortcuts,['reminders','提醒','◷']]){
+ for(const [key,label,symbol] of [['home',hasStaffRole('teacher')?'课堂':'首页','⌂'],...shortcuts,['reminders','提醒','◷']]){
   if(!routes.has(key))continue;
   const link=workbenchLink({...routes.get(key),label},leaveMenu);
   link.classList.add('workbench-tab');link.prepend(workbenchIcon(symbol));tabs.append(link);
@@ -536,9 +571,7 @@ function updateWorkbenchLocation(){
  page.textContent=title;
  const nav=$('workbench-navigation');
  const links=[...nav.querySelectorAll('[data-workbench-page]'),...$('workbench-tabs').querySelectorAll('[data-workbench-page]')];
- const current=$('main').querySelector('.workbench-overview')?'home':
-  activeWorkbenchView?.title===title?activeWorkbenchView.id:
-   workbenchRoute?.entries.has(workbenchRoute?.state.id)?workbenchRoute.state.id:null;
+ const current=$('main').querySelector('.workbench-overview')?'home':workbenchRoute?.state.id;
  $('workbench-page-back').hidden=!workbenchRoute?.state.index;
  for(const link of links){
   const active=link.dataset.workbenchPage===current;
@@ -611,7 +644,8 @@ function workbenchLessons(panel,items,inspect,date){
  panel.append(tabs,columns,list);
  const rows=items.map(item=>{
   const row=node('article',undefined,'workbench-lesson-row'),title=node('div',undefined,'workbench-lesson-name');
-  const open=button('查看',()=>openWorkbenchPage(()=>inspect(item)),'workbench-text-button workbench-lesson-open');
+  const open=button('查看签到',()=>hasStaffRole('teacher')?
+   openWorkbenchDetail(()=>inspect(item),{previous:()=>teacherDashboard(date)}):inspect(item),'workbench-text-button workbench-lesson-open');
   open.setAttribute('aria-label','查看'+item.class_name+'签到');open.dataset.lessonId=item.id;
   title.append(node('strong',item.class_name),node('small',[item.course_name,item.is_substitute?'临时代课':''].filter(Boolean).join(' · ')));
   const time=item.flexible_checkin?flexibleCheckinLabel(item):lessonTime(item.starts_at)+' – '+lessonTime(item.ends_at);
@@ -659,7 +693,7 @@ function workbenchOverview({date=chinaToday(),loadLessons,inspect,dateControls,s
  copy.append(node('h1',today?'今日工作台':'工作台'),node('p',teacherDisplayDate.format(new Date(date+'T12:00:00+08:00'))));
  header.append(copy);page.append(header);
  const enrollment=entries.get('enrollment');
- if(enrollment)header.append(button('＋ 招新登记',()=>openWorkbenchPage(enrollment.action)));
+ if(enrollment)header.append(button('纳新登记',()=>goWorkbenchSection('enrollment')));
  if(dateControls)header.append(dateControls);
  const metrics=node('div',undefined,'workbench-metrics'),courses=workbenchMetric(today?'今日课程':'当日课程','节');
  const expected=workbenchMetric('应到学生','人次'),pending=workbenchMetric('待处理事项','项');
@@ -672,12 +706,12 @@ function workbenchOverview({date=chinaToday(),loadLessons,inspect,dateControls,s
  const layout=node('div',undefined,'workbench-overview-grid'),side=node('div',undefined,'workbench-overview-side');
  const lessons=node('section',undefined,'workbench-overview-panel'),lessonHead=node('div',undefined,'workbench-panel-heading');
  lessonHead.append(node('h2',today?'今日课程':'当日课程'));
- if(entries.has('schedule'))lessonHead.append(button('查看完整课表 →',()=>openWorkbenchPage(()=>{
+ if(entries.has('schedule'))lessonHead.append(button('查看完整课表',()=>goWorkbenchSection('schedule',{action:()=>{
   adminScheduleView='daily';return adminScheduleDashboard(date);
- }),'workbench-text-button'));
+ }}),'workbench-text-button'));
  lessons.append(lessonHead);
  const reminders=node('section',undefined,'workbench-overview-panel'),reminderHead=node('div',undefined,'workbench-panel-heading');
- reminderHead.append(node('h2','需要你处理'),button('消息提醒 →',()=>openWorkbenchPage(workbenchReminders),'workbench-text-button'));
+ reminderHead.append(node('h2','需要你处理'),button('消息提醒',()=>goWorkbenchSection('reminders'),'workbench-text-button'));
  const reminderBody=node('div');reminders.append(reminderHead,reminderBody);side.append(reminders);
  const quick=node('section',undefined,'workbench-overview-panel workbench-overview-quick'),links=node('div');
  quick.append(node('h2','常用操作'),links);
@@ -708,7 +742,7 @@ function workbenchOverview({date=chinaToday(),loadLessons,inspect,dateControls,s
   reminderBody.replaceChildren();
   for(const item of available.slice(0,3)){
    const row=node('div',undefined,'workbench-todo'),copy=node('div');
-   const open=button('查看 →',()=>openWorkbenchPage(item.open),'workbench-text-button');open.setAttribute('aria-label','查看'+item.title);
+   const open=button('查看',()=>openWorkbenchReminder(item),'workbench-text-button');open.setAttribute('aria-label','查看'+item.title);
    copy.append(node('strong',item.title),node('p',item.detail));row.append(workbenchIcon('◷'),copy,open);reminderBody.append(row);
   }
   if(!available.length)reminderBody.append(status(partial?'暂时无法读取待办。':'当前没有需要处理的事项。'));
@@ -729,15 +763,15 @@ async function dashboard(){
  workbenchOverview({date,
   loadLessons:reviewer?null:async()=> (await api('/v1/admin/lessons?date='+encodeURIComponent(date))).items,
   inspect:item=>openCancelledLesson(item,true),balanceEndpoint:reviewer?null:'/v1/admin/students',
-  shortcuts:reviewer?['review','registration-month','kpi']:owner?['attendance','payroll','accounts']:
-   campus?['directory','renewal','schedule']:['accounts','directory','schedule'],
+  shortcuts:reviewer?['reports-entry','review','payroll','registration-month']:owner?['attendance','payroll','accounts']:
+   campus?['schedule','directory','reports-entry','renewal']:['accounts','directory','schedule'],
  });
 }
 
 workbenchMobile.addEventListener('change',()=>resetWorkbenchDrawer?.());
 window.addEventListener('popstate',restoreWorkbenchSection);
 window.addEventListener('beforeunload',event=>{
- if($('main').querySelector('[data-workbench-draft="dirty"]')){event.preventDefault();event.returnValue=true;}
+ if($('main').querySelector('[data-workbench-draft="dirty"],form[aria-busy="true"]')){event.preventDefault();event.returnValue=true;}
 });
 $('workbench-skip').addEventListener('click',event=>{event.preventDefault();focusWorkbenchContent();});
 new MutationObserver(updateWorkbenchLocation).observe($('main'),{childList:true});

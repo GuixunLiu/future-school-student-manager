@@ -69,9 +69,9 @@ async function teacherStudentsDashboard(){
  const faceClasses=new Set(classes.filter(item=>item.can_enroll_face).map(item=>item.id));
  const faceEnabled=webFaceEnabled()&&faceClasses.size>0;
  const heading=campusHeading('我的学生',faceEnabled?'在已开放的班级可提前录入人脸。':'按班级查看学生名单和剩余课时。');
- heading.append(button('返回课堂',()=>teacherDashboard(),'secondary'),
-  button('我的调班申请',()=>staffRequestDashboard('teacher'),'secondary'),
-  button('我的长期不来申请',()=>studentLongAbsenceDashboard(false),'secondary'));
+ heading.append(workbenchHomeButton(),
+  button('我的调班申请',()=>openWorkbenchDetail(()=>staffRequestDashboard('teacher'),{section:'my-transfers'}),'secondary'),
+  button('我的长期不来申请',()=>openWorkbenchDetail(()=>studentLongAbsenceDashboard(false),{section:'my-long-absences'}),'secondary'));
  if(enrollment_classes.length)heading.append(button('录入学生',()=>openTeacherEnrollment(enrollment_classes)));
  const filter=node('section',undefined,'panel teacher-filter');
  const label=node('label','任课班级'),classroom=node('select');
@@ -263,7 +263,8 @@ async function studentLongAbsenceDashboard(staff, selected=''){
  if(main.firstElementChild!==origin)return;
  const heading=campusHeading(staff?'长期不来学生':'我的长期不来申请',
   staff?'审核本校区的申请，或为学生重新安排上课班级。':'审核通过后，从审核所在周的周一开始生效。');
- heading.append(button(staff?'返回工作台':'返回我的学生',staff?dashboard:teacherStudentsDashboard,'secondary'));
+ heading.append(staff?workbenchHomeButton():button('返回我的学生',
+  ()=>returnFromWorkbenchDetail(()=>goWorkbenchSection('students')),'secondary'));
  const panel=node('section',undefined,'panel attendance-panel'),tabs=node('nav',undefined,'directory-tabs'),list=node('div');
  let current=selected||(items.some(item=>item.status==='pending')?'pending':'approved');
  if(staff){
@@ -395,7 +396,7 @@ async function staffRequestDashboard(kind){
  const titles={cross:'跨校区代课申请',teacher:'我的调班申请',class:'学生调班申请',accounts:'教师开户申请'};
  const heading=campusHeading(titles[kind],cross?'开课校区发起，由受邀教师所属校区确认。':
   accounts?'校区提交后，由系统管理员开通教师账号。':'升级或调班经确认后更新班级和后续应到名单。');
- heading.append(button('返回',teacher?()=>teacherDashboard():dashboard,'secondary'));
+ heading.append(teacher?button('返回我的学生',()=>returnFromWorkbenchDetail(()=>goWorkbenchSection('students')),'secondary'):workbenchHomeButton());
  if(accounts&&hasStaffRole('campus_admin'))heading.append(button('申请开通教师账号',openTeacherAccountRequest));
  const list=node('section',undefined,'panel device-list');
  const statuses={pending:'待确认',approved:'已确认',rejected:'已退回'};
@@ -462,7 +463,7 @@ function openStaffRequestDecision(kind,path,item,action){
 async function staffPerformanceDashboard(period='week',day=chinaToday()){
  const data=await api('/v1/staff/performance?'+new URLSearchParams({period,date:day}));
  const heading=campusHeading('教师到课率',data.start+' 至 '+data.end+' · 只统计已结束课次');
- heading.append(button('返回工作台',hasStaffRole('performance_reviewer')?feeReviewDashboard:dashboard,'secondary'));
+ heading.append(workbenchHomeButton());
  const panel=node('section',undefined,'panel'),form=node('form',undefined,'directory-form');
  const periodField=staffSelect(form,'统计周期',[['week','每周'],['month','每月']]);periodField.value=period;
  const date=field(form,'查询日期','date');date.value=day;
@@ -491,14 +492,16 @@ async function payrollDashboard(month=null){
  const data=await api('/v1/payroll'+(month?'?'+new URLSearchParams({month}):''));
  const heading=campusHeading(reviewer||owner?'工资明细':'我的工资单',
   data.month?data.month+' · 已发放工资单':'按工资月份查看已发放的工资单');
- heading.append(button('返回工作台',reviewer?feeReviewDashboard:owner||hasStaffRole('campus_admin')?dashboard:()=>teacherDashboard(),'secondary'));
- if(reviewer)heading.append(button('核对并发放工资',()=>payrollPreviewDashboard(data.month||shiftMonth(chinaToday().slice(0,7),-1))));
+ heading.append(workbenchHomeButton());
+ if(reviewer)heading.append(button('核对并发放工资',()=>openWorkbenchDetail(
+  ()=>payrollPreviewDashboard(data.month||shiftMonth(chinaToday().slice(0,7),-1)),
+  {section:'payroll',previous:()=>payrollDashboard(data.month)})));
  const panel=node('section',undefined,'panel');
  if(data.months.length){
   const label=node('label','工资月份'),select=node('select');select.setAttribute('aria-label','工资月份');
   for(const value of data.months)select.append(new Option(value,value));
   select.value=data.month;
-  select.addEventListener('change',()=>payrollDashboard(select.value).catch(showError));label.append(select);panel.append(label);
+  select.addEventListener('change',()=>goWorkbenchSection('payroll',{action:()=>payrollDashboard(select.value)}).catch(showError));label.append(select);panel.append(label);
  }
  if(!data.items.length)panel.append(node('p','暂无已发放工资单。','empty'));
  else{
@@ -527,15 +530,19 @@ async function payrollDashboard(month=null){
 async function payrollPreviewDashboard(month){
  const data=await api('/v1/payroll/preview?'+new URLSearchParams({month}));
  const heading=campusHeading('核对并发放工资','确认后，老板可查看全校明细，收件人可查看自己的工资单。');
- heading.append(button('返回工资明细',()=>payrollDashboard(),'secondary'));
+ heading.append(button('返回工资明细',()=>returnFromWorkbenchDetail(()=>payrollDashboard()),'secondary'));
  if(data.pending_bonus_count)heading.append(button('核对本月纳新奖励',
-  ()=>workbenchEnrollment(month+'-01',true),'secondary'));
+  ()=>openWorkbenchDetail(()=>workbenchEnrollment(month+'-01',true,{
+   back:()=>payrollPreviewDashboard(month),backLabel:'返回工资核对',
+  }),{section:'registration-month',previous:()=>payrollPreviewDashboard(month)}),'secondary'));
  const filter=node('form',undefined,'panel directory-form'),monthField=field(filter,'工资月份','month');
  monthField.value=month;
  const view=node('button','重新计算');view.type='submit';filter.append(view);
  filter.addEventListener('submit',async event=>{
-  event.preventDefault();view.disabled=true;
-  try{await payrollPreviewDashboard(monthField.value);}catch(error){showError(error);}finally{view.disabled=false;}
+  event.preventDefault();if(!confirmWorkbenchLeave())return;
+  const selected=monthField.value;view.disabled=true;
+  try{await payrollPreviewDashboard(selected);rememberWorkbenchPage('payroll',()=>payrollPreviewDashboard(selected));}
+  catch(error){showError(error);}finally{view.disabled=false;}
  });
  const form=node('form',undefined,'panel directory-form'),entries=[];
  const eligible=data.closed&&data.items.length&&!data.published&&!data.pending_bonus_count;
@@ -565,15 +572,20 @@ async function payrollPreviewDashboard(month){
   label.append(check,node('span','已核对本月课时费、纳新和续费奖励、调整金额及收件人'));
   const submit=node('button','确认发放工资单');submit.type='submit';form.append(label,submit);
   const command=directoryCommandState(form);
+  const clearDraft=trackWorkbenchForm(form);
   form.addEventListener('submit',async event=>{
-   event.preventDefault();
+   event.preventDefault();if(submit.disabled)return;
    const adjustments=entries.filter(entry=>entry.unrated||(entry.amount.value&&entry.amount.valueAsNumber!==0))
     .map(entry=>({teacher_id:entry.id,cents:Math.round(entry.amount.valueAsNumber*100),reason:entry.reason.value.trim()}));
-   submit.disabled=true;
+   submit.disabled=true;form.setAttribute('aria-busy','true');
    try{
     await api('/v1/payroll',command({month:data.month,source_digest:data.source_digest,adjustments}));
-    await payrollDashboard(data.month);notify('工资单已发放');
-   }catch(error){showError(error);}finally{submit.disabled=false;}
+    clearDraft();
+    const openPublished=()=>payrollDashboard(data.month);
+    form.removeAttribute('aria-busy');
+    await returnFromWorkbenchDetail(openPublished,{refreshPrevious:openPublished});
+    notify('工资单已发放');
+   }catch(error){showError(error);}finally{submit.disabled=false;form.removeAttribute('aria-busy');}
   });
  }
  $('main').replaceChildren(heading,filter,form);

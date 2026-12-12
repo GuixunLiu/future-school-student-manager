@@ -62,7 +62,7 @@ async function workbenchKpi(date,month){
  const query=month?'?'+new URLSearchParams({month}):'';
  const data=await api('/v1/workbench/kpi'+query);
  const heading=campusHeading('KPI 考核结果','');
- heading.append(button('返回工作提交',()=>workbenchDashboard(date),'secondary'));
+ heading.append(workbenchHomeButton());
  const nodes=[heading];
  if(data.months.length){
   const section=workSection('考核月份');
