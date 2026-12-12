@@ -111,7 +111,8 @@ async function teacherStudentsDashboard(){
     }
    }
    actions.append(controls);
-   controls.append(button('课时与调班',()=>openTeacherStudent(item,item),'secondary'));
+   controls.append(button('调班',()=>openTeacherClassTransfer(item),'secondary'),
+    button('申请长期不来',()=>openLongAbsenceRequest(item,item,item.name),'secondary'));
    const student=node('td',item.name,'student-name');
    if(item.external_ref)student.append(node('small','学号 '+item.external_ref,'revision'));
    row.append(student,node('td',item.class_name),node('td',teacherLessonHours(item.balance_units)),actions);
@@ -156,73 +157,24 @@ function openTeacherEnrollment(classes){
  });
 }
 
-function teacherBalanceForm(student,lesson,data){
- const dialog=$('device-dialog'),form=node('form',undefined,'directory-form');
- const hours=field(form,'核对后的剩余课时','number');
- hourInput(hours,-1000000,10000000);
- const reason=scheduleReason(form,'调整原因','例如：已核对旧名册的剩余课时');
- form.append(node('p','填写核对后的余额总额。该学生各班级使用同一个课时余额。','hint'));
- const submit=node('button','保存剩余课时');submit.type='submit';
- const status=node('p','','hint');status.setAttribute('role','status');status.hidden=true;
- const refresh=button('重新核对余额',()=>openTeacherStudent(student,lesson,form),'secondary');
- refresh.hidden=true;form.append(status,submit,refresh);
- const command=directoryCommandState(form);
- let stale=false;
- form.addEventListener('submit',async event=>{
-  event.preventDefault();if(submit.disabled)return;
-  submit.disabled=true;form.setAttribute('aria-busy','true');status.hidden=false;status.textContent='正在保存课时…';
-  try{
-   const result=await api('/v1/teacher/students/'+encodeURIComponent(student.student_id)+'/balance',
-    command({class_id:lesson.class_id,units:lessonUnits(hours.value),reason:reason.value.trim(),
-     expected_revision:data.student.balance_revision}),'PUT');
-   if(!form.isConnected||!dialog.open)return;
-   dialog.close();
-   notify(data.student.name+' 的剩余课时已保存为 '+teacherLessonHours(result.units)+'。');
-   await (lesson.id?teacherLesson(lesson.id):teacherStudentsDashboard())
-    .catch(()=>notify('剩余课时已保存，请刷新后查看。'));
-  }catch(error){
-   stale=error.code==='balance_changed';
-   refresh.hidden=!stale;status.textContent=error.message;showError(error);
-  }finally{submit.disabled=stale;form.removeAttribute('aria-busy');}
- });
- return form;
-}
-
-async function openTeacherStudent(student,lesson,refreshForm=null){
+async function openTeacherClassTransfer(student){
  const data=await api('/v1/teacher/students/'+encodeURIComponent(student.student_id)+'/class-options?'+
-  new URLSearchParams({class_id:lesson.class_id}));
+  new URLSearchParams({class_id:student.class_id}));
  const dialog=$('device-dialog');
- if(refreshForm&&(!dialog.open||!refreshForm.isConnected))return;
- const content=directoryDialog(data.student.name+' · 课时与调班');
- content.append(node('p','当前剩余 '+teacherLessonHours(data.student.balance_units),'hint'));
- const attendanceActions=node('div',undefined,'dialog-actions');
- attendanceActions.append(button('申请长期不来',()=>openLongAbsenceRequest(student,lesson,data.student.name),'secondary'));
- content.append(attendanceActions);
- if(data.can_edit_balance)content.append(node('h3','修改剩余课时'),teacherBalanceForm(student,lesson,data));
- content.append(node('h3','本班扣课记录'));
- if(data.deductions.length){
-  const table=directoryTable(['上课时间','扣课时','扣课后余额']);
-  for(const entry of data.deductions){
-   const row=node('tr');
-   row.append(node('td',monthlyTime(entry.starts_at)),node('td',teacherLessonHours(-entry.units_delta)),
-    node('td',teacherLessonHours(entry.units)));
-   table.body.append(row);
-  }
-  content.append(table.scroll);
- }else content.append(node('p','暂无本班扣课记录。','hint'));
+ const content=directoryDialog(data.student.name+' · 调班');
  if(data.classes.length){
   const form=node('form',undefined,'directory-form');
   const kind=staffSelect(form,'申请类型',[['promotion','升级'],['transfer','调班']]);
   const target=staffSelect(form,'目标班级',data.classes.map(item=>[item.id,item.name+' · '+item.course_name]));
   const reason=scheduleReason(form,'申请原因','填写升级或调班依据');
   const submit=node('button','提交申请');submit.type='submit';form.append(submit);
-  content.append(node('h3','申请升级或调班'),form);
+  content.append(form);
   const command=directoryCommandState(form);
   form.addEventListener('submit',async event=>{
    event.preventDefault();submit.disabled=true;
    try{
     await api('/v1/teacher/class-requests',command({
-     student_id:student.student_id,source_class_id:lesson.class_id,target_class_id:target.value,
+     student_id:student.student_id,source_class_id:student.class_id,target_class_id:target.value,
      kind:kind.value,expected_version:data.student.version,reason:reason.value.trim()
     }));
     $('device-dialog').close();notify('已提交，等待校区管理员确认');

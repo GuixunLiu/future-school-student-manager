@@ -31,6 +31,12 @@ WORKBENCH_RECORD_SOURCE = """FROM workbench_submissions s
     LEFT JOIN teacher_campuses t ON t.org_id=s.org_id AND t.user_id=s.submitted_by
         AND s.campus_id IS NULL AND s.kind IN ('teacher_plan','teacher_month')
     LEFT JOIN campuses c ON c.org_id=s.org_id AND c.id=coalesce(s.campus_id,t.campus_id)"""
+RENEWAL_REPORT_SOURCE = """renewal_records r LEFT JOIN (
+    SELECT DISTINCT ON (org_id,entity_id) org_id,entity_id,(detail->>'occurred_at')::bigint AS occurred_at
+    FROM audit_log WHERE action='renewal_business_date_corrected'
+    ORDER BY org_id,entity_id,seq DESC
+) correction ON correction.org_id=r.org_id AND correction.entity_id=r.id"""
+RENEWAL_REPORT_TIME = 'COALESCE(correction.occurred_at,r.occurred_at)'
 
 
 def day_value(value):
@@ -736,12 +742,12 @@ class Workbench:
             if summary_only:
                 if not monthly:
                     raise Problem(422, 'workbench_period', '月度看板请选择月份')
-                summary = db.execute('''WITH history AS (
+                summary = db.execute(f'''WITH history AS (
                         SELECT * FROM workbench_historical_registrations
                         WHERE org_id=%s AND occurred_on>=%s AND occurred_on<%s
                     ), payments AS (
-                        SELECT r.student_id AS student_key,r.amount_cents FROM renewal_records r
-                        WHERE r.org_id=%s AND r.occurred_at>=%s AND r.occurred_at<%s
+                        SELECT r.student_id AS student_key,r.amount_cents FROM {RENEWAL_REPORT_SOURCE}
+                        WHERE r.org_id=%s AND {RENEWAL_REPORT_TIME}>=%s AND {RENEWAL_REPORT_TIME}<%s
                         UNION ALL
                         SELECT coalesce(student_id,'history:'||campus_id||':'||student_name),amount_cents
                         FROM history WHERE kind='renewal'
@@ -764,7 +770,7 @@ class Workbench:
                     (org_id,first,last,org_id,start,end,org_id,start,end,org_id,start,end)).fetchone()
                 return {'month': month, 'summary': summary}
             if owner:
-                counts = db.execute('''SELECT c.name AS campus_name,
+                counts = db.execute(f'''SELECT c.name AS campus_name,
                     (SELECT count(*) FROM enrollment_records e JOIN classes cl ON cl.org_id=e.org_id
                         AND cl.id=e.class_id WHERE e.org_id=c.org_id AND cl.campus_id=c.id
                         AND e.occurred_at>=%s AND e.occurred_at<%s) +
@@ -772,8 +778,8 @@ class Workbench:
                         AND h.campus_id=c.id AND h.kind='enrollment' AND NOT h.month_only
                         AND h.occurred_on>=%s AND h.occurred_on<%s) AS new_students,
                     (SELECT count(DISTINCT student_key) FROM (
-                        SELECT r.student_id AS student_key FROM renewal_records r WHERE r.org_id=c.org_id
-                        AND r.campus_id=c.id AND r.occurred_at>=%s AND r.occurred_at<%s
+                        SELECT r.student_id AS student_key FROM {RENEWAL_REPORT_SOURCE} WHERE r.org_id=c.org_id
+                        AND r.campus_id=c.id AND {RENEWAL_REPORT_TIME}>=%s AND {RENEWAL_REPORT_TIME}<%s
                         UNION ALL
                         SELECT coalesce(h.student_id,'history:'||h.campus_id||':'||h.student_name)
                         FROM workbench_historical_registrations h WHERE h.org_id=c.org_id
@@ -799,17 +805,17 @@ class Workbench:
                 WHERE e.org_id=%s AND e.occurred_at>=%s AND e.occurred_at<%s
                   AND (%s::text IS NULL OR cl.campus_id=%s) ORDER BY e.occurred_at,e.id''',
                 (org_id, start, end, campus, campus)).fetchall()
-            renewals = db.execute('''SELECT r.id,r.student_id,s.name AS student_name,
+            renewals = db.execute(f'''SELECT r.id,r.student_id,s.name AS student_name,
                     d.grade,d.contact,d.previous_course,
-                    co.name AS course_name,r.occurred_at,r.source_ref,c.id AS campus_id,c.name AS campus_name,
+                    co.name AS course_name,{RENEWAL_REPORT_TIME} AS occurred_at,r.source_ref,c.id AS campus_id,c.name AS campus_name,
                     u.display_name AS followup_teacher,r.renewal_bonus_cents,r.amount_cents
-                FROM renewal_records r JOIN students s ON s.org_id=r.org_id AND s.id=r.student_id
+                FROM {RENEWAL_REPORT_SOURCE} JOIN students s ON s.org_id=r.org_id AND s.id=r.student_id
                 JOIN courses co ON co.org_id=r.org_id AND co.id=r.course_id
                 LEFT JOIN campuses c ON c.org_id=r.org_id AND c.id=r.campus_id
                 LEFT JOIN users u ON u.org_id=r.org_id AND u.id=r.followup_teacher_id
                 LEFT JOIN workbench_renewal_details d ON d.org_id=r.org_id AND d.renewal_id=r.id
-                WHERE r.org_id=%s AND r.occurred_at>=%s AND r.occurred_at<%s
-                  AND (%s::text IS NULL OR r.campus_id=%s) ORDER BY r.occurred_at,r.id''',
+                WHERE r.org_id=%s AND {RENEWAL_REPORT_TIME}>=%s AND {RENEWAL_REPORT_TIME}<%s
+                  AND (%s::text IS NULL OR r.campus_id=%s) ORDER BY occurred_at,r.id''',
                 (org_id, start, end, campus, campus)).fetchall()
             history = db.execute('''SELECT h.id,h.kind,h.student_id,h.student_name,h.course_name,h.amount_cents,
                     h.month_only,h.grade,h.previous_course,h.source_channel,
@@ -842,8 +848,8 @@ class Workbench:
             campus = actor.get('campus_id')
             if 'campus_admin' not in actor['roles'] or not campus:
                 raise Problem(403, 'workbench_enrollment_scope', '仅本校区管理员可补填续费资料')
-            row = db.execute('''SELECT occurred_at FROM renewal_records
-                WHERE org_id=%s AND campus_id=%s AND id=%s FOR UPDATE''',
+            row = db.execute(f'''SELECT {RENEWAL_REPORT_TIME} AS occurred_at FROM {RENEWAL_REPORT_SOURCE}
+                WHERE r.org_id=%s AND r.campus_id=%s AND r.id=%s FOR UPDATE OF r''',
                 (actor['org_id'], campus, renewal_id)).fetchone()
             if not row:
                 raise Problem(404, 'renewal_missing', '未找到该校区的续费记录')

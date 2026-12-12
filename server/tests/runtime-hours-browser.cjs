@@ -52,6 +52,8 @@ async function verify(browser,scale){
   await page.getByLabel('续费课时',{exact:true}).fill('10');
   assert.equal(await page.getByLabel('实收金额（元）',{exact:true}).inputValue(),'200.00');
   await page.getByLabel('跟进老师',{exact:true}).selectOption('t');
+  await page.getByLabel('业务发生时间（北京时间）',{exact:true}).fill('2026-11-05T10:00');
+  await page.getByText('本笔计入 2026年11月 月报。',{exact:true}).waitFor();
   await page.getByLabel('业务来源编号',{exact:true}).fill('fiction-renew');
   await page.getByRole('checkbox').check();
   await page.getByRole('button',{name:'确认续费并入账',exact:true}).click();
@@ -59,6 +61,10 @@ async function verify(browser,scale){
   assert.equal(writes[0].units_added,10*scale);
   assert.equal(writes[0].amount_cents,20000);
   assert.equal(writes[0].followup_teacher_id,'t');
+  assert.equal(writes[0].occurred_at,Date.parse('2026-11-05T10:00:00+08:00')/1000);
+  await page.getByRole('button',{name:'查看2026年11月月报',exact:true}).click();
+  await page.getByRole('heading',{name:'招新续费月报',exact:true}).waitFor();
+  assert.equal(await page.getByLabel('查看月份',{exact:true}).inputValue(),'2026-11');
   await page.evaluate(()=>adminEnrollmentDashboard());
   await page.getByLabel('学生姓名',{exact:true}).fill('虚构新生');await page.getByLabel('学生学号',{exact:true}).fill('fiction-new');
   await page.getByLabel('年级',{exact:true}).fill('五年级');await page.getByLabel('联系电话',{exact:true}).fill('01000000000');

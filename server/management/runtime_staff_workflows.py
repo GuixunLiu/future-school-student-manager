@@ -7,7 +7,7 @@ from psycopg.types.json import Jsonb
 
 from business.security import identifier
 from business.store import Problem, uid
-from .runtime_workbench import CHINA_TZ, next_month
+from .runtime_workbench import CHINA_TZ, RENEWAL_REPORT_SOURCE, RENEWAL_REPORT_TIME, next_month
 
 
 def _digest(payload):
@@ -24,7 +24,7 @@ class StaffWorkflows:
     def _require_teacher_roster_editing(self, actor):
         self._require_teacher(actor)
         if not self.teacher_roster_editing:
-            raise Problem(403, 'teacher_roster_closed', '教师名册和课时核对暂未开放')
+            raise Problem(403, 'teacher_roster_closed', '教师录入学生暂未开放')
 
     @staticmethod
     def _teacher_student(db, actor, student_id, class_id, *, lock=False):
@@ -63,7 +63,7 @@ class StaffWorkflows:
                 ORDER BY bl.created_at DESC,bl.id DESC LIMIT 50''',
                 (actor['org_id'], student_id, class_id)).fetchall()
             return {'student': student, 'classes': classes, 'deductions': deductions,
-                    'can_edit_balance': self.teacher_roster_editing}
+                    'can_edit_balance': False}
         return self.command(token, 'user', run)
 
     def teacher_students(self, token):
@@ -151,36 +151,10 @@ class StaffWorkflows:
             (org, class_id, now, org, class_id, student_id, now)).fetchone()
 
     def teacher_adjust_student_balance(self, token, student_id, data):
+        # Keep the legacy route so cached teacher pages receive a clear denial.
         def run(db, actor):
-            self._require_teacher_roster_editing(actor)
-            self._balance_input(data)
-            org, ref = actor['org_id'], data['command_ref']
-            hashed = _digest(['teacher_balance', student_id, data])
-            self._lock_command(db, actor, ref)
-            self._lock_balance_workflow(db, org, student_id)
-            self._teacher_student(db, actor, student_id, data['class_id'], lock=True)
-            prior = self._prior(db, actor, ref, hashed)
-            if prior:
-                return prior
-            balance = db.execute('''SELECT units,revision FROM student_balances
-                WHERE org_id=%s AND student_id=%s FOR UPDATE''', (org, student_id)).fetchone()
-            event_ref = 'teacher-balance:' + actor['id'] + ':' + ref
-            if balance:
-                result = self._apply_balance_adjustment(db, actor, student_id, balance, data, event_ref,
-                                                        audit_action='teacher_balance_adjusted')
-            else:
-                if data['expected_revision'] != 0 or db.execute(
-                        'SELECT 1 FROM opening_balances WHERE org_id=%s AND student_id=%s', (org, student_id)).fetchone():
-                    raise Problem(409, 'balance_changed', '期初课时记录已更新，请刷新后重新核对')
-                now = self.clock()
-                ledger_id = self._write_opening_balance(db, actor, student_id, data['units'], ref, event_ref,
-                                                        data['reason'], now)
-                self._audit(db, actor, 'teacher_opening_balance_reviewed', ledger_id,
-                            dict(student_id=student_id, units=data['units'], reason=data['reason']), now)
-                result = dict(student_id=student_id,units=data['units'],revision=1,duplicate=False,
-                              ledger_id=ledger_id,audited=True)
-            self._save_command(db, actor, ref, hashed, result, self.clock())
-            return result
+            self._require_teacher(actor)
+            raise Problem(403, 'teacher_balance_closed', '教师课时调整已关闭，请联系校区管理员')
         return self.command(token, 'user', run)
 
     def _temporary_transfer_source(self, db, actor, lesson_id, student_id, *, lock=False):
@@ -846,7 +820,7 @@ class StaffWorkflows:
         first, start, end = self._monthly_period(month)
         now = self.clock()
         data = self._teaching_fee_data(db, org_id, now, 'month', first.isoformat())
-        claims = db.execute('''WITH enrollment AS (
+        claims = db.execute(f'''WITH enrollment AS (
                 SELECT b.enrollment_id,b.recipient_id,b.cents,b.split_teachers,
                        e.recommended_teacher_id,e.trial_teacher_id
                 FROM enrollment_bonus_claims b JOIN enrollment_records e ON e.org_id=b.org_id AND e.id=b.enrollment_id
@@ -862,8 +836,8 @@ class StaffWorkflows:
                 UNION ALL
                 SELECT enrollment_id,trial_teacher_id,cents-cents/2,0 FROM enrollment WHERE split_teachers
                 UNION ALL
-                SELECT NULL,followup_teacher_id,0,renewal_bonus_cents FROM renewal_records
-                WHERE org_id=%s AND occurred_at>=%s AND occurred_at<%s AND renewal_bonus_cents>0
+                SELECT NULL,r.followup_teacher_id,0,r.renewal_bonus_cents FROM {RENEWAL_REPORT_SOURCE}
+                WHERE r.org_id=%s AND {RENEWAL_REPORT_TIME}>=%s AND {RENEWAL_REPORT_TIME}<%s AND r.renewal_bonus_cents>0
                 UNION ALL
                 SELECT NULL,followup_teacher_id,0,renewal_bonus_cents FROM workbench_historical_registrations
                 WHERE org_id=%s AND occurred_on>=%s AND occurred_on<%s AND renewal_bonus_cents>0

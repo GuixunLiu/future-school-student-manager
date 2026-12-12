@@ -21,7 +21,7 @@ from .runtime_faces import FACE_MODEL, FaceCipher, validate_frames, verify_face
 from .runtime_permissions import CampusPermissions, DEFAULT_ACCOUNT_PASSWORD
 from .runtime_balances import BalancePermissions
 from .runtime_staff_workflows import StaffWorkflows
-from .runtime_workbench import Workbench
+from .runtime_workbench import RENEWAL_REPORT_SOURCE, RENEWAL_REPORT_TIME, Workbench
 from .runtime_kpi import KpiReports
 from .runtime_wechat import WechatAttendance
 
@@ -3194,9 +3194,9 @@ class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, Ca
         SELECT count(*) AS new_students,coalesce(sum(amount_cents),0) AS enrollment_amount_cents,
                count(*) FILTER(WHERE amount_cents IS NULL) AS unrecorded_enrollment_amounts
         FROM registrations''', (*live, *history)).fetchone()
-        renewed = db.execute('''WITH payments AS (
-            SELECT student_id AS student_key,units_added,amount_cents FROM renewal_records
-            WHERE org_id=%s AND occurred_at>=%s AND occurred_at<%s AND (%s::text IS NULL OR campus_id=%s)
+        renewed = db.execute(f'''WITH payments AS (
+            SELECT r.student_id AS student_key,r.units_added,r.amount_cents FROM {RENEWAL_REPORT_SOURCE}
+            WHERE r.org_id=%s AND {RENEWAL_REPORT_TIME}>=%s AND {RENEWAL_REPORT_TIME}<%s AND (%s::text IS NULL OR r.campus_id=%s)
             UNION ALL
             SELECT coalesce(student_id,'history:'||campus_id||':'||student_name),NULL::integer,amount_cents
             FROM workbench_historical_registrations
@@ -3228,17 +3228,17 @@ class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, Ca
             WHERE h.org_id=%s AND h.occurred_on>=%s AND h.occurred_on<%s AND h.kind='enrollment'
               AND (%s::text IS NULL OR h.campus_id=%s)
         ) records ORDER BY occurred_at,id LIMIT 1001''', (*live, *history)).fetchall()
-        renewals = db.execute('''SELECT * FROM (
+        renewals = db.execute(f'''SELECT * FROM (
             SELECT r.id,r.student_id,s.name AS student_name,
                 r.course_id,co.name AS course_name,r.units_added,r.amount_cents,r.unit_price_cents,
-                r.occurred_at,r.source_ref,r.reason,u.display_name AS actor_name,followup.display_name AS followup_teacher_name,
+                {RENEWAL_REPORT_TIME} AS occurred_at,r.source_ref,r.reason,u.display_name AS actor_name,followup.display_name AS followup_teacher_name,
                 FALSE AS historical,FALSE AS month_only,NULL::text AS occurred_on
-            FROM renewal_records r
+            FROM {RENEWAL_REPORT_SOURCE}
             JOIN students s ON s.org_id=r.org_id AND s.id=r.student_id
             JOIN courses co ON co.org_id=r.org_id AND co.id=r.course_id
             JOIN users u ON u.org_id=r.org_id AND u.id=r.actor_id
             LEFT JOIN users followup ON followup.org_id=r.org_id AND followup.id=r.followup_teacher_id
-            WHERE r.org_id=%s AND r.occurred_at>=%s AND r.occurred_at<%s
+            WHERE r.org_id=%s AND {RENEWAL_REPORT_TIME}>=%s AND {RENEWAL_REPORT_TIME}<%s
               AND (%s::text IS NULL OR r.campus_id=%s)
             UNION ALL
             SELECT h.id,h.student_id,h.student_name,NULL,h.course_name,NULL,h.amount_cents,NULL,

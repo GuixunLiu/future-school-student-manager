@@ -258,8 +258,11 @@ async function scenario(browser,role){
    assert.deepEqual(writes,[]);
    await openFeature('我的学生');
    await page.getByRole('row').filter({has:page.getByRole('cell',{name:'虚构学生',exact:true})})
-    .filter({has:page.getByRole('cell',{name:'虚构班',exact:true})}).getByRole('button',{name:'课时与调班',exact:true}).click();
+    .filter({has:page.getByRole('cell',{name:'虚构班',exact:true})}).getByRole('button',{name:'调班',exact:true}).click();
    const dialog=page.locator('#device-dialog');
+   await dialog.getByRole('heading',{name:'虚构学生 · 调班',exact:true}).waitFor();
+   assert.equal(await dialog.getByRole('button',{name:'保存剩余课时'}).count(),0);
+   assert.equal(await dialog.getByRole('button',{name:'申请长期不来'}).count(),0);
    await dialog.getByLabel('申请类型',{exact:true}).selectOption('promotion');
    await dialog.getByLabel('目标班级',{exact:true}).selectOption('advanced');
    await dialog.getByLabel('申请原因',{exact:true}).fill('虚构晋级');

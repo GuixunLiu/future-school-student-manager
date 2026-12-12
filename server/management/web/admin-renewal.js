@@ -19,7 +19,20 @@ function renewalStudentRows(items,reviewerCampusId,workbenchDate){
  return body;
 }
 function renewalCourses(student){const courses=new Map();for(const item of adminClasses){const course=adminCourses.find(row=>row.id===item.course_id&&row.active);if((student.class_ids||[]).includes(item.id)&&course&&!courses.has(course.id))courses.set(course.id,course);}return [...courses.values()];}
-async function adminRenewalDashboard(reviewerCampusId=null,workbenchDate=null){
+function renewalReceiptPanel(receipt,reviewerCampusId,workbenchDate){
+ const day=scheduleDateKey(receipt.occurred_at),month=day.slice(0,7),reviewer=hasStaffRole('performance_reviewer');
+ const panel=node('section',undefined,'panel enrollment-receipt');panel.setAttribute('role','status');
+ panel.append(node('h2',receipt.duplicate?'该笔续费已登记':'续费已入账'),
+  node('p',receipt.student_name+' · '+receipt.course_name+' · '+teacherLessonHours(receipt.units_added)),
+  node('p','实收 '+teachingFeeMoney(receipt.amount_cents)+' · 剩余 '+teacherLessonHours(receipt.balance_units)),
+  node('p','业务日期 '+day+'，计入 '+registrationMonthLabel(month)+' 月报。'),
+  button('查看'+registrationMonthLabel(month)+'月报',()=>goWorkbenchSection(reviewer?'registration-month':'monthly',{
+   action:reviewer?()=>workbenchEnrollment(day,true,{campusId:receipt.campus_id||reviewerCampusId}):()=>adminMonthlyReport(month),
+   previous:()=>adminRenewalDashboard(reviewerCampusId,workbenchDate,receipt),
+  }),'secondary'));
+ return panel;
+}
+async function adminRenewalDashboard(reviewerCampusId=null,workbenchDate=null,receipt=null){
  const reviewer=hasStaffRole('performance_reviewer');
  const options=reviewer?await reviewerRegistrationOptions('renewal',reviewerCampusId):null;
  if(reviewer){
@@ -41,6 +54,7 @@ async function adminRenewalDashboard(reviewerCampusId=null,workbenchDate=null){
  }),'secondary'));
  actions.append(button('刷新',()=>adminRenewalDashboard(reviewerCampusId,workbenchDate),'secondary'));heading.append(copy,actions);
  const sections=[heading];
+ if(receipt)sections.push(renewalReceiptPanel(receipt,reviewerCampusId,workbenchDate));
  if(reviewer){
   sections.push(reviewerRegistrationCampus(options.campuses,reviewerCampusId,next=>goWorkbenchSection('renewal',{
    action:()=>adminRenewalDashboard(next,workbenchDate),
@@ -75,6 +89,12 @@ function openAdminRenewal(studentId,reviewerCampusId,workbenchDate){
  followupLabel.append(followup);form.append(followupLabel);
  const followupHint=node('p','实收续费每笔奖励跟进老师 50 元。','hint');form.append(followupHint);
  const occurred=field(form,'业务发生时间（北京时间）','datetime-local');occurred.value=chinaDateTimeLocal();
+ const reportMonth=node('p',undefined,'hint');reportMonth.setAttribute('role','status');
+ function showReportMonth(){
+  const month=occurred.value.slice(0,7);
+  reportMonth.textContent=month?'本笔计入 '+registrationMonthLabel(month)+' 月报。':'';
+ }
+ showReportMonth();
  const source=field(form,'业务来源编号');source.maxLength=100;source.placeholder='例如：收费单据或业务流水编号';
  const reasonLabel=node('label','续费说明'),reason=node('textarea');reason.className='renewal-reason';reason.required=true;reason.maxLength=200;reason.value='续费课时入账';reasonLabel.append(reason);form.append(reasonLabel);
  const confirmation=node('label',undefined,'check renewal-confirmation'),check=node('input');check.type='checkbox';check.required=true;confirmation.append(check,node('span','已核对学生、课程、续费课时、实收金额、成交单价和业务来源编号'));form.append(confirmation);
@@ -83,7 +103,7 @@ function openAdminRenewal(studentId,reviewerCampusId,workbenchDate){
  errorMessage.setAttribute('role','alert');submit.type='submit';submit.disabled=!courses.length;
  function group(title,...fields){const section=node('fieldset');section.append(node('legend',title),...fields);return section;}
  form.append(group('课程与金额',courseLabel,campusLabel,units.closest('label'),price.closest('label'),amount.closest('label')),
-  group('经办信息',followupLabel,followupHint,occurred.closest('label'),source.closest('label'),reasonLabel),
+  group('经办信息',followupLabel,followupHint,occurred.closest('label'),reportMonth,source.closest('label'),reasonLabel),
   confirmation,confirmationHint,errorMessage,submit);content.append(form);
  let previousPayload='',commandRef='',amountTouched=false;
  function selectedCourse(){return courses.find(item=>item.id===course.value);}
@@ -122,13 +142,17 @@ function openAdminRenewal(studentId,reviewerCampusId,workbenchDate){
   const dialog=$('device-dialog'),close=$('close-dialog'),hold=event=>event.preventDefault();
   dialog.addEventListener('cancel',hold);close.disabled=true;
   try{
-   const result=await api('/v1/admin/renewals',payload);$('device-dialog').close();await adminRenewalDashboard(reviewerCampusId,workbenchDate);
-   notify((result.duplicate?'该笔续费已登记，未重复入账。':'续费成功：')+student.name+' · '+result.course_name+'，实收 '+(result.amount_cents/100).toFixed(2)+' 元，余额 '+lessonHours(result.previous_balance_units)+' → '+teacherLessonHours(result.balance_units)+'；家长通知待发送任务 '+result.notification_tasks+' 条（微信发送未启用）');
+   const result=await api('/v1/admin/renewals',payload);
+   dialog.close();
+   const receipt={...result,student_name:student.name,occurred_at:result.occurred_at??occurredAt,units_added:result.units_added??added};
+   await adminRenewalDashboard(reviewerCampusId,workbenchDate,receipt).catch(()=>{
+    notify('续费已入账，计入 '+registrationMonthLabel(scheduleDateKey(receipt.occurred_at).slice(0,7))+'。请刷新查看。');
+   });
   }catch(error){
    if(form.isConnected&&dialog.open){errorMessage.textContent=error.message||'续费未完成，请重试。';errorMessage.tabIndex=-1;errorMessage.focus();}
    else showError(error);
   }finally{dialog.removeEventListener('cancel',hold);close.disabled=false;submit.disabled=false;}
  });
- occurred.addEventListener('input',()=>occurred.setCustomValidity(''));source.addEventListener('input',()=>source.setCustomValidity(''));reason.addEventListener('input',()=>reason.setCustomValidity(''));
+ occurred.addEventListener('input',()=>{occurred.setCustomValidity('');showReportMonth();});source.addEventListener('input',()=>source.setCustomValidity(''));reason.addEventListener('input',()=>reason.setCustomValidity(''));
  if(!$('device-dialog').open)$('device-dialog').showModal();units.focus();
 }

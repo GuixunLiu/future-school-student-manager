@@ -3692,7 +3692,7 @@ class RuntimeBusinessTests(PermissionAlignmentChecks, unittest.TestCase):
             self.assertEqual('ready', runtime_schema.runtime_readiness(db)['status'])
             self.assertEqual(before, db.execute('SELECT student_id,units FROM student_balances ORDER BY student_id').fetchall())
 
-    def test_teacher_can_record_own_roster_and_correct_balance_with_revision(self):
+    def test_teacher_can_record_own_roster_but_cannot_change_existing_balances(self):
         from fastapi.testclient import TestClient
         from management.runtime_api import create_app
 
@@ -3733,26 +3733,22 @@ class RuntimeBusinessTests(PermissionAlignmentChecks, unittest.TestCase):
         endpoint = path + '/' + student_id + '/balance'
         change = dict(class_id='class-a', units=25, expected_revision=1, reason='虚构课时核对',
                       command_ref='first-week-correction')
-        self.assertEqual(404, client.put(endpoint, headers=other, json=change).status_code)
+        self.assertEqual(403, client.put(endpoint, headers=other, json=change).status_code)
         self.assertEqual(403, client.put(endpoint, headers=manager, json=change).status_code)
-        self.assertEqual(404, client.put(endpoint, headers=teacher, json=dict(change, class_id='class-b')).status_code)
-        updated = client.put(endpoint, headers=teacher, json=change)
-        self.assertEqual(200, updated.status_code, updated.text)
-        self.assertEqual((25, 2), (updated.json()['units'], updated.json()['revision']))
-        self.assertTrue(client.put(endpoint, headers=teacher, json=change).json()['duplicate'])
-        self.assertEqual(409, client.put(endpoint, headers=teacher,
-                                         json=dict(change, command_ref='stale-correction')).status_code)
-        self.assertEqual((15, 25, 'teacher-a'), tuple(self.read(
-            "SELECT previous_units,units,actor_id FROM balance_ledger WHERE student_id=%s AND kind='adjustment'",
-            (student_id,)).values()))
+        blocked = client.put(endpoint, headers=teacher, json=change)
+        self.assertEqual(403, blocked.status_code, blocked.text)
+        self.assertEqual('teacher_balance_closed', blocked.json()['error']['code'])
+        self.assertEqual((15, 1), tuple(self.read('SELECT units,revision FROM student_balances WHERE student_id=%s',
+                                                 (student_id,)).values()))
+        self.assertIsNone(self.read("SELECT 1 FROM balance_ledger WHERE student_id=%s AND kind='adjustment'",(student_id,)))
         prior_empty = client.get(path + '/unreviewed/class-options?class_id=class-a', headers=teacher).json()
+        self.assertFalse(prior_empty['can_edit_balance'])
         self.assertIsNone(prior_empty['student']['balance_units'])
         self.assertEqual(0, prior_empty['student']['balance_revision'])
         reviewed = client.put(path + '/unreviewed/balance', headers=teacher,
                               json=dict(change, expected_revision=0, units=0, command_ref='record-zero-opening'))
-        self.assertEqual(200, reviewed.status_code, reviewed.text)
-        self.assertEqual(0, reviewed.json()['units'])
-        self.assertEqual('opening', self.read("SELECT kind FROM balance_ledger WHERE student_id='unreviewed'")['kind'])
+        self.assertEqual(403, reviewed.status_code, reviewed.text)
+        self.assertIsNone(self.read("SELECT 1 FROM balance_ledger WHERE student_id='unreviewed'"))
         app.state.runtime_store.teacher_roster_editing = False
         self.assertFalse(client.get(path, headers=teacher).json()['editing_enabled'])
         self.assertEqual(403, client.post(path, headers=teacher, json=create).status_code)
@@ -5020,6 +5016,35 @@ class RuntimeBusinessTests(PermissionAlignmentChecks, unittest.TestCase):
         self.assertEqual((5000,5000),paid['teacher-a'])
         self.assertEqual((5000,5000),paid['teacher-b'])
         self.assertEqual(balance_before,self.read("SELECT units,revision FROM student_balances WHERE student_id='student-a'"))
+
+    def test_renewal_date_correction_moves_reports_and_bonus_without_touching_receipt_or_balance(self):
+        north, _, campus, _, reviewer = self.permission_fixture()
+        original = int(datetime.fromisoformat('2026-11-25T09:00:00+08:00').timestamp())
+        corrected = int(datetime.fromisoformat('2026-12-07T09:00:00+08:00').timestamp())
+        self.store.clock = lambda: corrected + 86400
+        with psycopg.connect(self.conninfo) as db:
+            db.execute('UPDATE auth_sessions SET expires_at=%s', (corrected + 2 * 86400,))
+        paid = self.renewal_data(occurred_at=original, campus_id=north)
+        result = self.store.admin_renewal(campus, paid)
+        receipt_id = result['renewal_id']
+        receipt_before = self.read('SELECT occurred_at,amount_cents,units_added FROM renewal_records WHERE id=%s',(receipt_id,))
+        ledger_before = self.read('SELECT units,revision FROM student_balances WHERE student_id=%s',(result['student_id'],))
+        with self.store.connect() as db:
+            actor = {'org_id':'org-fiction','kind':'system','id':None}
+            for value in (original + 86400, corrected):
+                self.store._audit(db, actor, 'renewal_business_date_corrected', receipt_id,
+                                  {'occurred_at':value}, self.store.clock())
+        self.assertEqual([], self.store.admin_monthly_report(campus, '2026-11')['renewals'])
+        december = self.store.admin_monthly_report(campus, '2026-12')
+        self.assertEqual(1, december['overall']['renewal_events'])
+        self.assertEqual((receipt_id, corrected), (december['renewals'][0]['id'], december['renewals'][0]['occurred_at']))
+        self.assertEqual(corrected, self.store.workbench_enrollment(reviewer,'2026-12-12',True)['renewals'][0]['occurred_at'])
+        self.assertEqual(1,self.store.workbench_enrollment(reviewer,'2026-12-12',True,True)['summary']['renewal_events'])
+        self.assertEqual(0,self.store.workbench_enrollment(reviewer,'2026-11-25',True,True)['summary']['renewal_events'])
+        bonus = lambda month: sum(row.get('renewal_bonus_cents',0) for row in self.store.payroll_preview(reviewer,month)['items'])
+        self.assertEqual((0, 5000),(bonus('2026-11'),bonus('2026-12')))
+        self.assertEqual(receipt_before,self.read('SELECT occurred_at,amount_cents,units_added FROM renewal_records WHERE id=%s',(receipt_id,)))
+        self.assertEqual(ledger_before,self.read('SELECT units,revision FROM student_balances WHERE student_id=%s',(result['student_id'],)))
 
     def test_renewal_price_snapshot_survives_course_price_change(self):
         renewed = self.store.admin_renewal(ADMIN_TOKEN, self.renewal_data(
