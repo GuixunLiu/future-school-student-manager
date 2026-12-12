@@ -37,6 +37,12 @@ RENEWAL_REPORT_SOURCE = """renewal_records r LEFT JOIN (
     ORDER BY org_id,entity_id,seq DESC
 ) correction ON correction.org_id=r.org_id AND correction.entity_id=r.id"""
 RENEWAL_REPORT_TIME = 'COALESCE(correction.occurred_at,r.occurred_at)'
+RENEWAL_DETAIL_SOURCE = RENEWAL_REPORT_SOURCE + """ LEFT JOIN (
+    SELECT DISTINCT ON (org_id,entity_id) org_id,entity_id,(detail->>'gifted_units')::integer AS gifted_units
+    FROM audit_log WHERE action='renewal_gift_hours_classified'
+    ORDER BY org_id,entity_id,seq DESC
+) gifts ON gifts.org_id=r.org_id AND gifts.entity_id=r.id AND gifts.gifted_units BETWEEN 0 AND r.units_added"""
+RENEWAL_DETAIL_GIFTS = 'COALESCE(r.gifted_units,gifts.gifted_units)'
 
 
 def day_value(value):
@@ -810,8 +816,9 @@ class Workbench:
             renewals = db.execute(f'''SELECT r.id,r.student_id,s.name AS student_name,
                     d.grade,d.contact,d.previous_course,
                     co.name AS course_name,{RENEWAL_REPORT_TIME} AS occurred_at,r.source_ref,c.id AS campus_id,c.name AS campus_name,
-                    u.display_name AS followup_teacher,r.renewal_bonus_cents,r.amount_cents,r.units_added,r.gifted_units
-                FROM {RENEWAL_REPORT_SOURCE} JOIN students s ON s.org_id=r.org_id AND s.id=r.student_id
+                    u.display_name AS followup_teacher,r.renewal_bonus_cents,r.amount_cents,r.units_added,
+                    {RENEWAL_DETAIL_GIFTS} AS gifted_units
+                FROM {RENEWAL_DETAIL_SOURCE} JOIN students s ON s.org_id=r.org_id AND s.id=r.student_id
                 JOIN courses co ON co.org_id=r.org_id AND co.id=r.course_id
                 LEFT JOIN campuses c ON c.org_id=r.org_id AND c.id=r.campus_id
                 LEFT JOIN users u ON u.org_id=r.org_id AND u.id=r.followup_teacher_id

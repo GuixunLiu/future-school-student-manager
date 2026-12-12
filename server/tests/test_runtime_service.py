@@ -5074,6 +5074,27 @@ class RuntimeBusinessTests(PermissionAlignmentChecks, unittest.TestCase):
                     units_added=200,gifted_units=200,amount_cents=0,followup_teacher_id=None)
         self.assertEqual(0,self.store.admin_renewal(campus,free)['renewal_bonus_cents'])
 
+    def test_legacy_renewal_can_show_an_audited_gift_split_without_recrediting(self):
+        north, _, campus, _, reviewer = self.permission_fixture()
+        today = int(datetime.fromisoformat('2026-12-12T10:00:00+08:00').timestamp())
+        self.store.clock = lambda: today
+        with self.store.connect() as db:
+            db.execute('UPDATE auth_sessions SET expires_at=%s',(today+86400,))
+            db.execute('''INSERT INTO renewal_records(id,org_id,student_id,course_id,units_added,amount_cents,
+                unit_price_cents,occurred_at,source_ref,actor_id,reason,created_at,campus_id)
+                VALUES('legacy-payment','org-fiction','student-a','course-a',4600,288000,0,%s,
+                'legacy-payment-ref','admin-a','旧版续费',%s,%s)''',(today,today,north))
+        balance = self.read("SELECT units,revision FROM student_balances WHERE student_id='student-a'")
+        self.assertIsNone(self.store.admin_monthly_report(campus,'2026-12')['renewals'][0]['gifted_units'])
+        with self.store.connect() as db:
+            self.store._audit(db,{'org_id':'org-fiction','kind':'system','id':None},
+                              'renewal_gift_hours_classified','legacy-payment',{'gifted_units':600},today)
+        for report in (self.store.admin_monthly_report(campus,'2026-12'), self.store.workbench_enrollment(reviewer,'2026-12-12',True)):
+            row = report['renewals'][0]
+            self.assertEqual((4600,600,288000),tuple(row[key] for key in ('units_added','gifted_units','amount_cents')))
+        self.assertIsNone(self.read("SELECT gifted_units FROM renewal_records WHERE id='legacy-payment'")['gifted_units'])
+        self.assertEqual(balance,self.read("SELECT units,revision FROM student_balances WHERE student_id='student-a'"))
+
     def test_renewal_price_snapshot_survives_course_price_change(self):
         renewed = self.store.admin_renewal(ADMIN_TOKEN, self.renewal_data(
             amount_cents=200000, unit_price_cents=10000))

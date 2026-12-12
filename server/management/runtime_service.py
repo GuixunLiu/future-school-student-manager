@@ -21,7 +21,7 @@ from .runtime_faces import FACE_MODEL, FaceCipher, validate_frames, verify_face
 from .runtime_permissions import CampusPermissions, DEFAULT_ACCOUNT_PASSWORD
 from .runtime_balances import BalancePermissions
 from .runtime_staff_workflows import StaffWorkflows
-from .runtime_workbench import RENEWAL_REPORT_SOURCE, RENEWAL_REPORT_TIME, Workbench
+from .runtime_workbench import RENEWAL_DETAIL_GIFTS, RENEWAL_DETAIL_SOURCE, RENEWAL_REPORT_SOURCE, RENEWAL_REPORT_TIME, Workbench
 from .runtime_kpi import KpiReports
 from .runtime_wechat import WechatAttendance
 
@@ -3250,8 +3250,8 @@ class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, Ca
             SELECT r.id,r.student_id,s.name AS student_name,
                 r.course_id,co.name AS course_name,r.units_added,r.amount_cents,r.unit_price_cents,
                 {RENEWAL_REPORT_TIME} AS occurred_at,r.source_ref,r.reason,u.display_name AS actor_name,followup.display_name AS followup_teacher_name,
-                FALSE AS historical,FALSE AS month_only,NULL::text AS occurred_on,r.gifted_units
-            FROM {RENEWAL_REPORT_SOURCE}
+                FALSE AS historical,FALSE AS month_only,NULL::text AS occurred_on,{RENEWAL_DETAIL_GIFTS} AS gifted_units
+            FROM {RENEWAL_DETAIL_SOURCE}
             JOIN students s ON s.org_id=r.org_id AND s.id=r.student_id
             JOIN courses co ON co.org_id=r.org_id AND co.id=r.course_id
             JOIN users u ON u.org_id=r.org_id AND u.id=r.actor_id
