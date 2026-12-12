@@ -21,6 +21,7 @@ from .store import Problem, Store, uid
 
 _LOOPBACK_HOST = re.compile(r"(?:localhost|127\.0\.0\.1|\[::1\])(?::[0-9]{1,5})?")
 _PUBLIC_ORIGIN = re.compile(r"https?://(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}(?::[0-9]{1,5})?")
+_RUNTIME_FACE_CHECKIN = re.compile(r"/v1/teacher/lessons/[^/]+/face-checkin")
 
 
 class LocalGuard:
@@ -90,6 +91,8 @@ class LocalGuard:
             headers = [(k, v.replace(b"img-src 'self';", b"img-src 'self' blob:;")) if k == b"content-security-policy"
                        else (k, v) for k, v in headers]
         body_limit = self.body_limits.get((scope["method"], scope.get("path")), 16384)
+        if self.runtime_pictures and scope['method'] == 'POST' and _RUNTIME_FACE_CHECKIN.fullmatch(scope['path']):
+            body_limit = 48 * 1024
         lengths = [value for key, value in scope.get("headers", []) if key.lower() == b"content-length"]
         if lengths and (len(lengths) != 1 or len(lengths[0]) > len(str(body_limit))
                         or not lengths[0].isdigit() or int(lengths[0]) > body_limit):

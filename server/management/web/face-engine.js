@@ -48,7 +48,14 @@ const FaceEngine=(()=>{
   ]).catch(error=>{modelsPromise=null;throw error;});
   await modelsPromise;
  }
- async function descriptor(input){await prepare();const results=await faceapi.detectAllFaces(input,new faceapi.TinyFaceDetectorOptions({inputSize:224,scoreThreshold:.65})).withFaceLandmarks(true);if(results.length!==1)return null;const result=results[0],box=result.detection.box,width=Number(input.videoWidth||input.naturalWidth||input.width||0);if(result.detection.score<.72||!width||box.width<width*.2||box.width>width*.9)throw new Error('请靠近镜头，保持光线充足并确保只有一人入镜');const session=await model(),outputs=await session.run({data:tensor(aligned(input,result))}),feature=outputs.fc1||outputs[session.outputNames[0]];return normalize(feature.data);}
+ async function descriptor(input,onAligned){await prepare();const results=await faceapi.detectAllFaces(input,new faceapi.TinyFaceDetectorOptions({inputSize:224,scoreThreshold:.65})).withFaceLandmarks(true);if(results.length!==1)return null;const result=results[0],box=result.detection.box,width=Number(input.videoWidth||input.naturalWidth||input.width||0);if(result.detection.score<.72||!width||box.width<width*.2||box.width>width*.9)throw new Error('请靠近镜头，保持光线充足并确保只有一人入镜');const session=await model(),face=aligned(input,result),outputs=await session.run({data:tensor(face)}),feature=outputs.fc1||outputs[session.outputNames[0]];onAligned?.(face);return normalize(feature.data);}
+ function portraitPng(face){
+  const canvas=document.createElement('canvas');canvas.width=canvas.height=64;
+  const context=canvas.getContext('2d',{alpha:false});
+  context.drawImage(face,0,0,64,64);
+  const encoded=canvas.toDataURL('image/png').slice('data:image/png;base64,'.length);
+  return encoded.length<=24000?encoded:undefined;
+ }
  async function open(video,facingMode='user'){
   stop();
   video.srcObject=null;
@@ -84,6 +91,19 @@ const FaceEngine=(()=>{
   }
   if(video)video.srcObject=null;
  }
- async function capture(video,progress){if(!video.videoWidth)throw new Error('摄像头尚未准备好，请稍候');const frames=[];for(let index=0;index<3;index++){progress?.('正在采集稳定人脸 '+(index+1)+'/3');if(index)await wait(350);const frame=await descriptor(video);if(!frame)throw new Error('画面中必须只有一张清晰人脸');frames.push(frame);}return frames;}
+ async function capture(video,progress,onPortrait){
+  if(!video.videoWidth)throw new Error('摄像头尚未准备好，请稍候');
+  const frames=[];
+  for(let index=0;index<3;index++){
+   progress?.('正在采集稳定人脸 '+(index+1)+'/3');
+   if(index)await wait(350);
+   const frame=await descriptor(video,onPortrait&&index===1?face=>{
+    try{onPortrait(portraitPng(face));}catch(_){/* Attendance can continue without a thumbnail. */}
+   }:undefined);
+   if(!frame)throw new Error('画面中必须只有一张清晰人脸');
+   frames.push(frame);
+  }
+  return frames;
+ }
  return{MODEL,prepare,open,stop,capture,descriptor};
 })();

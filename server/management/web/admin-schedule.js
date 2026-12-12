@@ -194,7 +194,7 @@ async function openCancelledLesson(item,readOnly=hasStaffRole('owner')||item.fle
  if(!readOnly)content.append(node('p','可为未签到学生登记请假。请假不扣课时，取消课次仍不计入到课率。','hint'));
  if(!data.students.length){content.append(node('div','该课次没有学生名单','empty'));}else{
   const table=directoryTable(['学生 / 学号','签到状态','剩余课时','原扣课规则',...(readOnly?[]:['处理'])]);
-  for(const student of data.students){const row=node('tr'),identity=node('td');identity.append(node('strong',student.name),node('small',student.external_ref));const status={arrived:'已到',leave:'请假',missing:student.expected?'未签到':'无需到课'}[student.status]||'待核对',operations=node('td',undefined,'directory-actions');
+  for(const student of data.students){const row=node('tr'),identity=node('td');identity.append(studentIdentityLine(student,node('strong',student.name),{lesson_id:lesson.id}),node('small',student.external_ref));const status={arrived:'已到',leave:'请假',missing:student.expected?'未签到':'无需到课'}[student.status]||'待核对',operations=node('td',undefined,'directory-actions');
    if(student.expected&&student.status==='missing'){const leave=button('请假',()=>openCancelledLeave(item,student),'secondary');leave.dataset.action='cancelled-leave';leave.dataset.studentId=student.student_id;operations.append(leave);}else operations.append(node('span',student.status==='missing'?'无需处理':'已处理，保留记录','hint'));
    row.append(identity,node('td',status+' · v'+student.attendance_revision),node('td',teacherLessonHours(student.balance_units)),node('td',teacherLessonHours(student.charge_units)));
    if(!readOnly)row.append(operations);table.body.append(row);

@@ -59,6 +59,57 @@ function runtimeAuthHeaders(role=workbenchRole,campus=workbenchCampus){
  return token?{Authorization:'Bearer '+token,...(role?{'X-Workbench-Role':role}:{}),
   ...(role==='campus_admin'&&campus?{'X-Workbench-Campus':campus}:{})}:{};
 }
+const studentAvatarObservers=new WeakMap();
+const studentAvatarObserver=typeof IntersectionObserver==='function'?new IntersectionObserver(entries=>{
+ for(const {target,isIntersecting} of entries){
+  if(!isIntersecting&&!target.isConnected){studentAvatarObserver.unobserve(target);continue;}
+  if(isIntersecting){
+   studentAvatarObserver.unobserve(target);
+   studentAvatarObservers.get(target)?.();
+   studentAvatarObservers.delete(target);
+  }
+ }
+}):null;
+if(studentAvatarObserver){
+ const cleanup=new MutationObserver(records=>{
+  function release(line){
+   if(line.isConnected||!studentAvatarObservers.has(line))return;
+   studentAvatarObserver.unobserve(line);studentAvatarObservers.delete(line);
+  }
+  for(const record of records)for(const removed of record.removedNodes){
+   if(removed.nodeType!==Node.ELEMENT_NODE||removed.isConnected)continue;
+   release(removed);
+   removed.querySelectorAll('.student-identity-line').forEach(release);
+  }
+ });
+ for(const element of [$('main'),$('dialog-content')])cleanup.observe(element,{childList:true,subtree:true});
+}
+function studentIdentityLine(student,label,context){
+ if(!student.face_avatar)return label;
+ const line=node('span',undefined,'student-identity-line');line.append(label);
+ const studentId=student.student_id||student.id;
+ const query=new URLSearchParams(context).toString();
+ const path='/v1/students/'+encodeURIComponent(studentId)+'/avatar'+(query?'?'+query:'');
+ const session=[token,workbenchRole,workbenchCampus],headers=runtimeAuthHeaders();
+ const current=()=>line.isConnected&&token===session[0]&&workbenchRole===session[1]&&workbenchCampus===session[2];
+ async function load(){
+  if(!current())return;
+  try{
+   const response=await fetch(path,{headers,cache:'no-store'});
+   if(!response.ok||response.headers.get('Content-Type')!=='image/png')return;
+   const portrait=await response.blob();
+   if(!current())return;
+   const image=node('img',undefined,'student-list-avatar'),source=URL.createObjectURL(portrait);
+   image.alt='';image.width=image.height=32;
+   image.onload=()=>{URL.revokeObjectURL(source);if(current())line.prepend(image);};
+   image.onerror=()=>URL.revokeObjectURL(source);
+   image.src=source;
+  }catch(_){/* Keep the student's name available when the image cannot load. */}
+ }
+ if(studentAvatarObserver){studentAvatarObservers.set(line,load);studentAvatarObserver.observe(line);}
+ else requestAnimationFrame(load);
+ return line;
+}
 async function api(path,body,method,role=workbenchRole,campus=workbenchCampus){const response=await fetch(path,{method:method||(body===undefined?'GET':'POST'),headers:{...runtimeAuthHeaders(role,campus),...(body!==undefined?{'Content-Type':'application/json'}:{})},body:body===undefined?undefined:JSON.stringify(body),cache:'no-store'});let data;try{data=await response.json();}catch{data=null;}if(!response.ok||!data){if(response.status===401&&token)login();const error=Error(data?.error?.message||'服务暂时不可用，请稍后重试（'+response.status+'）');error.status=response.status;error.code=data?.error?.code;throw error;}return data;}
 function login(){
  token='';identity=accountIdentity=workbenchRole=workbenchCampus=null;$('identity').replaceChildren();$('device-dialog').close();

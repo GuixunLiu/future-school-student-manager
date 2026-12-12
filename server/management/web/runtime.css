@@ -1310,3 +1310,5 @@
 @media (forced-colors: active) {
   .workbench-tab[aria-current="page"], .runtime-workbench .directory-tabs [aria-pressed="true"] { border-color: Highlight; }
 }
+.student-identity-line { display: inline-flex; align-items: center; gap: 8px; max-width: 100%; vertical-align: middle; }
+.student-list-avatar { width: 32px; height: 32px; border-radius: 50%; object-fit: cover; flex: 0 0 32px; }

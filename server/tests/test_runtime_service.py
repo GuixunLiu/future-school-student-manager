@@ -1,13 +1,17 @@
 """Real PostgreSQL tests for unified runtime transactions and HTTP scopes."""
 from tests.postgres_fixture import loopback_conninfo
 from concurrent.futures import ThreadPoolExecutor
+from base64 import b64encode
 import importlib.util
 from datetime import datetime
 import json
 from pathlib import Path
+from random import Random
+import struct
 import tempfile
 import unittest
 from unittest.mock import patch
+import zlib
 
 import psycopg
 from psycopg import sql
@@ -3250,6 +3254,65 @@ class RuntimeBusinessTests(PermissionAlignmentChecks, unittest.TestCase):
         self.assertEqual(422, client.post(checkin_path, headers=teacher, json=invalid).status_code)
         self.assertEqual(422, client.post(checkin_path, headers=teacher,
                                           json=dict(face_checkin('http-web-extra'), unexpected=True)).status_code)
+
+    def test_web_face_avatar_requires_success_is_private_and_is_saved_only_once(self):
+        from fastapi.testclient import TestClient
+        from management.runtime_api import create_app
+
+        def png_chunk(kind, data):
+            return struct.pack('>I', len(data)) + kind + data + struct.pack('>I', zlib.crc32(kind + data))
+
+        rng = Random(713)
+        pixels = b''.join(b'\0' + rng.randbytes(64 * 3) for _ in range(64))
+        signature = b'\x89PNG\r\n\x1a\n'
+        header = png_chunk(b'IHDR', struct.pack('>2I5B', 64, 64, 8, 2, 0, 0, 0))
+        end = png_chunk(b'IEND', b'')
+        image = png_chunk(b'IDAT', zlib.compress(pixels))
+        expected = signature + header + image + end
+        uploaded = signature + header + png_chunk(b'tEXt', b'Comment\0fixture') + image + end
+        avatar = b64encode(uploaded).decode('ascii')
+        replacement = b64encode(signature + header + png_chunk(b'IDAT', zlib.compress(bytes(len(pixels)))) + end).decode('ascii')
+
+        self.store.face_key = FACE_KEY
+        self.store.admin_face_profile(ADMIN_TOKEN, 'student-a', face_profile())
+        client = TestClient(create_app(self.conninfo, lambda: 1000, allow_test_client=True,
+                                       face_key=FACE_KEY, web_face_enabled=True))
+        teacher = {'Authorization': 'Bearer ' + USER_TOKEN}
+        other = {'Authorization': 'Bearer ' + OTHER_USER_TOKEN}
+        path = '/v1/teacher/lessons/lesson-a/face-checkin'
+        portrait = '/v1/students/student-a/avatar'
+        lesson = {'lesson_id': 'lesson-a'}
+        wrong = dict(face_checkin('wrong', face_frames(1)), avatar_png=avatar)
+        self.assertEqual(409, client.post(path, headers=teacher, json=wrong).status_code)
+        self.assertEqual(404, client.get(portrait, headers=teacher, params=lesson).status_code)
+        accepted = client.post(path, headers=teacher, json=dict(face_checkin(), avatar_png=avatar))
+        self.assertEqual(201, accepted.status_code, accepted.text)
+        self.assertNotIn('avatar_png', accepted.json())
+        self.assertNotIn(signature, self.read('SELECT avatar_ciphertext FROM face_profiles')['avatar_ciphertext'])
+        self.assertEqual(401, client.get(portrait, params=lesson).status_code)
+        self.assertEqual(403, client.get(portrait, headers=other, params=lesson).status_code)
+        self.assertEqual(404, client.get(portrait, headers=other, params={'class_id': 'class-b'}).status_code)
+        download = client.get(portrait, headers=teacher, params=lesson)
+        self.assertEqual((200, 'image/png', 'no-store', expected),
+                         (download.status_code, download.headers['content-type'], download.headers['cache-control'], download.content))
+        self.assertEqual(expected, client.get(portrait, headers=teacher, params={'class_id': 'class-a'}).content)
+        self.assertTrue(self.store.teacher_lesson(USER_TOKEN, 'lesson-a')['students'][0]['face_avatar'])
+        self.assertTrue(self.store.teacher_students(USER_TOKEN)['items'][0]['face_avatar'])
+        self.assertTrue(self.store.admin_students(ADMIN_TOKEN)['items'][0]['face_avatar'])
+        self.assertTrue(self.store.admin_lesson(ADMIN_TOKEN, 'lesson-a')['students'][0]['face_avatar'])
+        self.assertEqual(200, client.post(path, headers=teacher, json=dict(face_checkin(), avatar_png=replacement)).status_code)
+        with psycopg.connect(self.conninfo) as connection:
+            connection.execute("""INSERT INTO lessons(id,org_id,class_id,starts_at,ends_at,state,created_at)
+                VALUES('lesson-next','org-fiction','class-a',200,300,'scheduled',1);
+                INSERT INTO lesson_teachers VALUES('org-fiction','lesson-next','teacher-a','虚构教师甲');
+                INSERT INTO lesson_students VALUES('org-fiction','class-a','lesson-next','student-a',TRUE,1);
+                INSERT INTO attendance_records VALUES('org-fiction','lesson-next','student-a','missing',0,NULL,1);""")
+        next_result = self.store.teacher_face_checkin(USER_TOKEN, 'lesson-next', dict(face_checkin('next'), avatar_png=replacement))
+        self.assertTrue(next_result['accepted'])
+        self.assertEqual(expected, client.get(portrait, headers=teacher, params=lesson).content)
+        self.store.admin_face_profile(ADMIN_TOKEN, 'student-a', face_profile('replace-profile'))
+        self.assertEqual(404, client.get(portrait, headers=teacher, params=lesson).status_code)
+        self.assertIsNone(self.read('SELECT avatar_ciphertext FROM face_profiles WHERE NOT active')['avatar_ciphertext'])
 
     @staticmethod
     def reschedule_data(command='lesson-reschedule', **changes):

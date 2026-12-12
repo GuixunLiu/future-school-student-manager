@@ -19,6 +19,7 @@ from business.api import LocalGuard
 from business.models import Input, Login
 from business.store import Problem
 from .runtime_service import RuntimeStore, WorkbenchToken
+from .runtime_faces import AVATAR_BASE64_LIMIT
 from .runtime_schema import runtime_readiness
 from .runtime_reports import run_due_reports
 from .runtime_kpi import KPI_UPLOAD_LIMIT
@@ -471,6 +472,7 @@ class FaceCheckinInput(Input):
     student_id: str = Field(min_length=1, max_length=80)
     model_version: str = Field(min_length=1, max_length=40)
     descriptors: list[list[float]] = Field(min_length=3, max_length=3)
+    avatar_png: str | None = Field(default=None, max_length=AVATAR_BASE64_LIMIT)
 
 
 class DeviceEnrollmentInput(Input):
@@ -1476,6 +1478,11 @@ def create_app(conninfo, clock=None, *, allow_test_client=False, face_key=None,
         if result['duplicate']:
             response.status_code = 200
         return result
+
+    @app.get('/v1/students/{student_id}/avatar')
+    def student_face_avatar(student_id: str, token: Token, lesson_id: str | None = None, class_id: str | None = None):
+        portrait = store.student_face_avatar(token, student_id, lesson_id=lesson_id, class_id=class_id)
+        return Response(portrait, media_type='image/png')
 
     @app.post('/v1/teacher/lessons/{lesson_id}/face-checkin', status_code=201)
     def teacher_face_checkin(lesson_id: str, data: FaceCheckinInput, response: Response, token: Token):

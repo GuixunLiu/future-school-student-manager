@@ -1,12 +1,13 @@
 """Encrypted SFace profiles and server-side identity verification.
 
-Only normalized 128-value descriptors cross the browser API. Original camera
-frames are never persisted by this module. AES-GCM associated data binds every
-ciphertext to its organization, student and model version.
+Original camera frames stay in the browser. A web check-in can also supply a
+small aligned portrait, encrypted separately from the recognition descriptors.
 """
 import base64
 import json
 import math
+import struct
+import zlib
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.exceptions import InvalidTag
@@ -17,6 +18,61 @@ from business.store import Problem
 FACE_MODEL = 'sface-int8bq-v1'
 FRAME_COUNT = 3
 DESCRIPTOR_SIZE = 128
+AVATAR_SIZE = 64
+AVATAR_BASE64_LIMIT = 24000
+PNG_SIGNATURE = b'\x89PNG\r\n\x1a\n'
+
+
+def checked_avatar(value):
+    """Keep only image data from a bounded, non-interlaced RGB(A) thumbnail."""
+    if not value or len(value) > AVATAR_BASE64_LIMIT:
+        return None
+    try:
+        raw = base64.b64decode(value, validate=True)
+        if not raw.startswith(PNG_SIGNATURE):
+            return None
+        src = memoryview(raw)
+        offset = len(PNG_SIGNATURE)
+        header = None
+        compressed = bytearray()
+        while offset + 12 <= len(src):
+            length, kind = struct.unpack_from('>I4s', src, offset)
+            end = offset + 12 + length
+            if end > len(src):
+                return None
+            data = src[offset + 8:end - 4]
+            if zlib.crc32(src[offset + 4:end - 4]) != struct.unpack_from('>I', src, end - 4)[0]:
+                return None
+            if header is None:
+                if kind != b'IHDR' or length != 13:
+                    return None
+                width, height, depth, color, compression, filtering, interlace = struct.unpack('>2I5B', data)
+                if (width, height, depth) != (AVATAR_SIZE, AVATAR_SIZE, 8) or color not in {2, 6} or any((compression, filtering, interlace)):
+                    return None
+                header = bytes(data)
+                stride = 1 + width * (3 if color == 2 else 4)
+            elif kind == b'IDAT':
+                compressed.extend(data)
+            elif kind == b'IEND':
+                if length or end != len(src):
+                    return None
+                expected_size = height * stride
+                decoder = zlib.decompressobj()
+                pixels = decoder.decompress(compressed, expected_size + 1)
+                if (len(pixels) != expected_size or not decoder.eof or decoder.unused_data
+                        or any(code > 4 for code in pixels[::stride])):
+                    return None
+                return PNG_SIGNATURE + _png_chunk(b'IHDR', header) + _png_chunk(b'IDAT', zlib.compress(pixels)) + _png_chunk(b'IEND', b'')
+            elif not kind[0] & 32:
+                return None
+            offset = end
+    except (TypeError, ValueError, zlib.error):
+        return None
+    return None
+
+
+def _png_chunk(kind, data):
+    return struct.pack('>I', len(data)) + kind + data + struct.pack('>I', zlib.crc32(kind + data))
 
 
 def validate_frames(frames):
@@ -72,6 +128,22 @@ class FaceCipher:
         except (InvalidTag, ValueError, TypeError):
             raise Problem(409, 'face_profile_invalid', '人脸档案无法读取，请由校区管理员重新录入') from None
         return validate_frames(frames)
+
+    @staticmethod
+    def avatar_context(org_id, student_id, profile_id):
+        return '\0'.join(('avatar-png-v1', org_id, student_id, profile_id)).encode('utf-8')
+
+    def encrypt_avatar(self, org_id, student_id, profile_id, portrait, nonce):
+        context = self.avatar_context(org_id, student_id, profile_id)
+        return nonce + self.cipher.encrypt(nonce, portrait, context)
+
+    def decrypt_avatar(self, org_id, student_id, profile_id, stored):
+        raw = bytes(stored)
+        context = self.avatar_context(org_id, student_id, profile_id)
+        try:
+            return self.cipher.decrypt(raw[:12], raw[12:], context)
+        except (InvalidTag, ValueError):
+            raise Problem(404, 'student_avatar_missing', '暂无学生头像') from None
 
 
 def verify_face(query_frames, profile_frames):

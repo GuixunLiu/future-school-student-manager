@@ -10,11 +10,11 @@ async function scenario(browser,role){
  const organizationWide=role==='owner'||role==='account_admin';
  const identity={display_name:'虚构操作员',roles,campus_id:organizationWide?null:'north',campus_name:organizationWide?null:'虚构北校区',teacher_campus_name:'虚构南校区',web_hour_unit_scale:100,web_face_enabled:role==='teacher'};
  const campus=[{id:'north',name:'虚构北校区'},{id:'south',name:'虚构南校区'}];
- const student={student_id:'s',name:'虚构学生',class_id:'c',class_name:'虚构班',balance_units:1000};
+ const student={student_id:'s',name:'虚构学生',class_id:'c',class_name:'虚构班',balance_units:1000,face_avatar:true};
  const teacherRoster=[student,{...student,class_id:'c2',class_name:'虚构另一班'},
-  {...student,student_id:'low',name:'虚构低余额学生',balance_units:450},
-  {...student,student_id:'over',name:'虚构超出门槛学生',balance_units:1001},
-  {...student,student_id:'unknown',name:'虚构待核对学生',balance_units:null}];
+  {...student,student_id:'low',name:'虚构低余额学生',balance_units:450,face_avatar:false},
+  {...student,student_id:'over',name:'虚构超出门槛学生',balance_units:1001,face_avatar:false},
+  {...student,student_id:'unknown',name:'虚构待核对学生',balance_units:null,face_avatar:false}];
  const now=Math.floor(Date.now()/1000);
  const campusLessons=[
   {id:'ongoing',class_name:'虚构在上课班',course_name:'虚构编程课',teacher_names:'虚构任课教师',state:'scheduled',starts_at:now-1800,ends_at:now+1800,expected_count:8,arrived_count:7},
@@ -30,6 +30,13 @@ async function scenario(browser,role){
  page.on('pageerror',error=>errors.push(error.message));
  await page.route(origin+'/**',async route=>{
   const request=route.request(),name=new URL(request.url()).pathname;requests.push(name);
+  if(name==='/v1/students/s/avatar'){
+   assert.equal(request.headers().authorization,'Bearer fiction');
+   assert.equal(request.headers()['x-workbench-role'],'teacher');
+   const query=new URL(request.url()).searchParams;
+   assert.ok(query.get('lesson_id')==='teacher-lesson'||['c','c2'].includes(query.get('class_id')));
+   return route.fulfill({contentType:'image/png',path:path.join(assets,'future-school-logo.png')});
+  }
   if(name==='/v1/workbench/forms'&&request.method()==='PUT')return route.fulfill({status:409,json:{error:{message:'虚构保存冲突，请保留输入并重试。'}}});
   if(['POST','PUT'].includes(request.method())&&name!=='/v1/auth/login'){
    const body=request.postDataJSON();writes.push({path:name,body});
@@ -215,6 +222,10 @@ async function scenario(browser,role){
    await page.getByRole('button',{name:'查看课堂',exact:true}).click();
    await page.getByRole('button',{name:'查看虚构教师签到课签到',exact:true}).click();
    await page.getByRole('heading',{name:'虚构教师签到课',exact:true}).waitFor();
+   const avatar=page.locator('.teacher-lesson-roster .student-list-avatar');
+   await avatar.waitFor();
+   assert.equal(await avatar.getAttribute('alt'),'');
+   assert.equal(await avatar.evaluate(image=>image.naturalWidth>0),true);
    const checkinButton=page.getByRole('button',{name:'为虚构学生人脸签到',exact:true});
    assert.equal(await checkinButton.isDisabled(),true);
    assert.equal(await page.locator('.teacher-checkin-reason').textContent(),'09:30 开放签到');
@@ -257,6 +268,10 @@ async function scenario(browser,role){
    await page.getByRole('heading',{name:'消息提醒',exact:true}).waitFor();
    assert.deepEqual(writes,[]);
    await openFeature('我的学生');
+   const roster=page.getByRole('table',{name:'任课班级学生名单'});
+   await roster.locator('.student-list-avatar').first().waitFor();
+   const studentWithoutAvatar=roster.getByRole('row').filter({hasText:'虚构低余额学生'});
+   assert.equal(await studentWithoutAvatar.locator('.student-list-avatar').count(),0);
    await page.getByRole('row').filter({has:page.getByRole('cell',{name:'虚构学生',exact:true})})
     .filter({has:page.getByRole('cell',{name:'虚构班',exact:true})}).getByRole('button',{name:'调班',exact:true}).click();
    const dialog=page.locator('#device-dialog');

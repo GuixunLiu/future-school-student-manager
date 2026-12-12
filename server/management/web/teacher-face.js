@@ -1,6 +1,6 @@
 'use strict';
 
-function openStudentFaceCapture({title, message, enrollment=false, submitLabel, save, complete, handleError}){
+function openStudentFaceCapture({title, message, enrollment=false, saveAvatar=false, submitLabel, save, complete, handleError}){
  const dialog=$('device-dialog'),content=$('dialog-content');
  FaceEngine.stop();
  content.replaceChildren();
@@ -75,10 +75,12 @@ function openStudentFaceCapture({title, message, enrollment=false, submitLabel, 
   if(consent){consent.readOnly=true;confirmed.disabled=true;}
   try{
    if(!payload){
-    const frames=await FaceEngine.capture(video,showStatus);
+    let avatar;
+    const frames=await FaceEngine.capture(video,showStatus,saveAvatar?value=>{avatar=value;}:undefined);
     if(!current())return;
     FaceEngine.stop(video);ready=false;
     payload={ref:runtimeRequestRef(),model_version:FaceEngine.MODEL,descriptors:frames};
+    if(avatar)payload.avatar_png=avatar;
     if(consent)Object.assign(payload,{consent_ref:consent.value.trim(),identity_confirmed:confirmed.checked});
    }
    showStatus(enrollment?'正在加密保存人脸档案…':'正在核验所选学生…');
@@ -117,9 +119,11 @@ function openTeacherFaceCheckin(student,lesson=currentLesson?.lesson){
  };
  const defaultPrompt=lesson.annual_fee_class?'请学生本人入镜，核验通过后记录出勤。':'请这位学生本人入镜，核验通过后完成签到并扣除本节课课时。';
  const checkin=(prompt=defaultPrompt)=>openStudentFaceCapture({
-  title:'人脸签到 · '+student.name,message:prompt,submitLabel:'核验并签到',
-  save:({ref,model_version,descriptors})=>api(endpoint+'/face-checkin',{
-   event_ref:ref,student_id:student.student_id,model_version,descriptors
+  title:'人脸签到 · '+student.name,
+  message:student.face_avatar===false?prompt+'本次签到成功后会保存一张名单头像。':prompt,
+  saveAvatar:student.face_avatar===false,submitLabel:'核验并签到',
+  save:({ref,...payload})=>api(endpoint+'/face-checkin',{
+   ...payload,event_ref:ref,student_id:student.student_id
   }),
   complete:async result=>{
    $('device-dialog').close();

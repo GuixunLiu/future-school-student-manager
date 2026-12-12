@@ -113,7 +113,8 @@ async function teacherStudentsDashboard(){
    actions.append(controls);
    controls.append(button('调班',()=>openTeacherClassTransfer(item),'secondary'),
     button('申请长期不来',()=>openLongAbsenceRequest(item,item,item.name),'secondary'));
-   const student=node('td',item.name,'student-name');
+   const student=node('td',undefined,'student-name');
+   student.append(studentIdentityLine(item,node('span',item.name),{class_id:item.class_id}));
    if(item.external_ref)student.append(node('small','学号 '+item.external_ref,'revision'));
    row.append(student,node('td',item.class_name),node('td',teacherLessonHours(item.balance_units)),actions);
    table.body.append(row);

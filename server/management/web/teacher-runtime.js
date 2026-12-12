@@ -153,7 +153,7 @@ async function teacherLesson(lessonId,originPanel=null){
  heading.append(copy,actions);
  const table=node('table'),head=node('thead'),headRow=node('tr');table.setAttribute('aria-label','学生签到名单');for(const label of ['学生','签到状态',lesson.annual_fee_class?'本次扣课':'剩余课时','操作']){const cell=node('th',label);cell.scope='col';headRow.append(cell);}head.append(headRow);const body=node('tbody');
  const entries=[],checkinControls=[];
- for(const student of data.students){const row=node('tr'),name=node('td',undefined,'student-name');name.textContent=student.name;const status=node('td'),[label,className]=attendanceLabel(student);status.append(node('span',label,className));const balance=node('td',lesson.annual_fee_class?'0 课时':teacherLessonHours(student.balance_units),lesson.annual_fee_class?'annual-fee-attendance':undefined),operations=node('td'),buttons=node('div',undefined,'attendance-actions');
+ for(const student of data.students){const row=node('tr'),name=node('td',undefined,'student-name');name.append(studentIdentityLine(student,node('span',student.name),{lesson_id:lesson.id}));const status=node('td'),[label,className]=attendanceLabel(student);status.append(node('span',label,className));const balance=node('td',lesson.annual_fee_class?'0 课时':teacherLessonHours(student.balance_units),lesson.annual_fee_class?'annual-fee-attendance':undefined),operations=node('td'),buttons=node('div',undefined,'attendance-actions');
   if(student.temporary_transfer_to){
    const starts=student.temporary_target_starts_at,ends=student.temporary_target_ends_at;
    const date=student.temporary_target_flexible?flexibleCheckinLabel({starts_at:starts,ends_at:ends}):

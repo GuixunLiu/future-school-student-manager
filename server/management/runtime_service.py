@@ -17,7 +17,7 @@ from psycopg.types.json import Jsonb
 
 from business.security import ITERATIONS, identifier, new_token, password_hash, token_digest, valid_token, verify_password
 from business.store import Problem, uid
-from .runtime_faces import FACE_MODEL, FaceCipher, validate_frames, verify_face
+from .runtime_faces import FACE_MODEL, FaceCipher, checked_avatar, validate_frames, verify_face
 from .runtime_permissions import CampusPermissions, DEFAULT_ACCOUNT_PASSWORD
 from .runtime_balances import BalancePermissions
 from .runtime_staff_workflows import StaffWorkflows
@@ -311,7 +311,8 @@ class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, Ca
                     CASE WHEN shared.other_campus THEN NULL ELSE sb.revision END AS balance_revision,
                     NOT shared.other_campus AS editable,
                     COALESCE(sv.version,0) AS version,fp.model_version AS face_model_version,
-                    (fp.id IS NOT NULL) AS face_registered
+                    (fp.id IS NOT NULL) AS face_registered,
+                    s.active AND fp.avatar_ciphertext IS NOT NULL AS face_avatar
                 FROM students s
                 LEFT JOIN LATERAL (
                     SELECT array_agg(e.class_id ORDER BY c.name,c.id) AS class_ids,
@@ -2058,11 +2059,12 @@ class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, Ca
                 raise Problem(404, 'lesson_missing', '未找到该课次')
             students = db.execute('''SELECT ls.student_id,s.name,s.external_ref,ls.expected,ls.charge_units,
                     ar.status,ar.revision AS attendance_revision,sb.units AS balance_units,
-                    sb.revision AS balance_revision
+                    sb.revision AS balance_revision,s.active AND fp.avatar_ciphertext IS NOT NULL AS face_avatar
                 FROM lesson_students ls JOIN students s ON s.org_id=ls.org_id AND s.id=ls.student_id
                 JOIN attendance_records ar ON ar.org_id=ls.org_id AND ar.lesson_id=ls.lesson_id
                     AND ar.student_id=ls.student_id
                 LEFT JOIN student_balances sb ON sb.org_id=ls.org_id AND sb.student_id=ls.student_id
+                LEFT JOIN face_profiles fp ON fp.org_id=ls.org_id AND fp.student_id=ls.student_id AND fp.active
                 WHERE ls.org_id=%s AND ls.lesson_id=%s ORDER BY s.name,s.id''',
                 (actor['org_id'], lesson_id)).fetchall()
             if actor.get('campus_id'):
@@ -3498,6 +3500,7 @@ class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, Ca
             students = db.execute('''SELECT ls.student_id,s.name,s.active AS student_active,ls.expected,ls.charge_units,
                     ar.status,ar.revision AS attendance_revision,sb.units AS balance_units,
                     sb.revision AS balance_revision,fp.id IS NOT NULL AS face_registered,
+                    s.active AND fp.avatar_ciphertext IS NOT NULL AS face_avatar,
                     outbound_class.name AS temporary_transfer_to,inbound_class.name AS temporary_transfer_from,
                     tl.starts_at AS temporary_target_starts_at,tl.ends_at AS temporary_target_ends_at,
                     tl.state AS temporary_target_state,
@@ -3533,6 +3536,42 @@ class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, Ca
                     'students': [dict(row) for row in students]}
         return self.command(token, 'user', run)
 
+    def student_face_avatar(self, token, student_id, *, lesson_id=None, class_id=None):
+        def run(db, actor):
+            org_id = actor['org_id']
+            teacher_only = 'teacher' in actor['roles'] and not {'admin', 'campus_admin', 'owner'} & actor['roles']
+            if lesson_id is not None:
+                if teacher_only:
+                    lesson = db.execute('''SELECT class_id FROM lessons WHERE org_id=%s AND id=%s''',
+                                        (org_id, lesson_id)).fetchone()
+                    if not lesson:
+                        raise Problem(404, 'lesson_missing', '未找到课堂')
+                    self._teacher_lesson_allowed(db, actor, lesson_id, lesson['class_id'])
+                else:
+                    self._require_campus_operations(actor, read_only=True)
+                    self._scope_record(db, actor, 'lessons', lesson_id)
+                allowed = db.execute('''SELECT 1 FROM lesson_students WHERE org_id=%s AND lesson_id=%s
+                    AND student_id=%s''', (org_id, lesson_id, student_id)).fetchone()
+            elif class_id is not None:
+                self._require_teacher(actor)
+                allowed = self._teacher_student(db, actor, student_id, class_id)
+            else:
+                self._require_campus_operations(actor, read_only=True)
+                campus_id = actor.get('campus_id')
+                allowed = campus_id is None or db.execute('''SELECT 1 FROM student_class_enrollments e
+                    JOIN classes c ON c.org_id=e.org_id AND c.id=e.class_id
+                    WHERE e.org_id=%s AND e.student_id=%s AND e.left_at IS NULL AND c.campus_id=%s''',
+                    (org_id, student_id, campus_id)).fetchone()
+            if allowed:
+                row = db.execute('''SELECT f.id,f.avatar_ciphertext FROM face_profiles f
+                    JOIN students s ON s.org_id=f.org_id AND s.id=f.student_id AND s.active AND s.archived_at IS NULL
+                    WHERE f.org_id=%s AND f.student_id=%s AND f.active AND f.avatar_ciphertext IS NOT NULL''',
+                    (org_id, student_id)).fetchone()
+                if row:
+                    return FaceCipher(self.face_key).decrypt_avatar(org_id, student_id, row['id'], row['avatar_ciphertext'])
+            raise Problem(404, 'student_avatar_missing', '暂无学生头像')
+        return self.command(token, 'user', run)
+
     def _write_student_face_profile(self, db, actor, student, data, *, lesson_id=None, class_id=None):
         org_id, student_id = actor['org_id'], student['id']
         consent_ref = data['consent_ref'].strip()
@@ -3546,7 +3585,7 @@ class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, Ca
         retired = 0
         teacher_enrollment = lesson_id is not None or class_id is not None
         if not teacher_enrollment:
-            retired = db.execute('''UPDATE face_profiles SET active=FALSE,retired_at=%s
+            retired = db.execute('''UPDATE face_profiles SET active=FALSE,retired_at=%s,avatar_ciphertext=NULL
                 WHERE org_id=%s AND student_id=%s AND active=TRUE''', (now, org_id, student_id)).rowcount
         elif db.execute('SELECT 1 FROM face_profiles WHERE org_id=%s AND student_id=%s AND active',
                         (org_id, student_id)).fetchone():
@@ -3681,6 +3720,7 @@ class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, Ca
     def teacher_face_checkin(self, token, lesson_id, data):
         reference = data['event_ref']
         payload = dict(data, lesson_id=lesson_id)
+        avatar = payload.pop('avatar_png', None)
         digest = canonical_digest('teacher_face_checkin', payload)
         student_id = data['student_id']
 
@@ -3696,7 +3736,8 @@ class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, Ca
                 raise Problem(409, 'face_model_mismatch', '人脸模型版本不一致，请刷新页面后重新采集')
             frames = validate_frames(data['descriptors'])
             fact, now = self._teacher_face_attendance(db, actor, lesson, student_id)
-            profile = db.execute('''SELECT model_version,descriptor_ciphertext FROM face_profiles
+            profile = db.execute('''SELECT id,model_version,descriptor_ciphertext,avatar_ciphertext IS NOT NULL AS has_avatar
+                FROM face_profiles
                 WHERE org_id=%s AND student_id=%s AND active''', (actor['org_id'], student_id)).fetchone()
             if not profile:
                 raise Problem(409, 'face_profile_missing', '该学生尚未录入人脸，请先录入')
@@ -3716,6 +3757,10 @@ class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, Ca
                                                   fact['balance_revision'], now,
                                                   '教师网页人脸签到扣课时')
             self._queue_wechat_attendance(db, actor, fact, units, now, now)
+            if not profile['has_avatar'] and (portrait := checked_avatar(avatar)):
+                encrypted = cipher.encrypt_avatar(actor['org_id'], student_id, profile['id'], portrait, secrets.token_bytes(12))
+                db.execute('''UPDATE face_profiles SET avatar_ciphertext=%s
+                    WHERE id=%s AND active AND avatar_ciphertext IS NULL''', (encrypted, profile['id']))
             response = dict(accepted=True, duplicate=False, event_id=event_id,
                             event_ref=reference, lesson_id=lesson_id,
                             student_id=student_id, student_name=student['name'],

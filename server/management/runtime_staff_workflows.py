@@ -71,11 +71,13 @@ class StaffWorkflows:
             self._require_teacher(actor)
             rows = db.execute('''SELECT s.id AS student_id,s.name,s.external_ref,c.id AS class_id,c.name AS class_name,
                     b.units AS balance_units, CASE WHEN c.id=ANY(%s) THEN EXISTS(SELECT 1 FROM face_profiles f
-                        WHERE f.org_id=s.org_id AND f.student_id=s.id AND f.active) ELSE FALSE END AS face_registered
+                        WHERE f.org_id=s.org_id AND f.student_id=s.id AND f.active) ELSE FALSE END AS face_registered,
+                    fp.avatar_ciphertext IS NOT NULL AS face_avatar
                 FROM teacher_classes t JOIN classes c ON c.org_id=t.org_id AND c.id=t.class_id
                 JOIN student_class_enrollments e ON e.org_id=c.org_id AND e.class_id=c.id AND e.left_at IS NULL
                 JOIN students s ON s.org_id=e.org_id AND s.id=e.student_id AND s.active
                 LEFT JOIN student_balances b ON b.org_id=s.org_id AND b.student_id=s.id
+                LEFT JOIN face_profiles fp ON fp.org_id=s.org_id AND fp.student_id=s.id AND fp.active
                 WHERE t.org_id=%s AND t.user_id=%s ORDER BY c.name,c.id,s.name,s.id''',
                 (list(self.teacher_roster_face_classes), actor['org_id'], actor['id'])).fetchall()
             classes = db.execute('''SELECT c.id,c.name,co.name AS course_name,co.active AS course_active
