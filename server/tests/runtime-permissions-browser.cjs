@@ -8,7 +8,7 @@ async function scenario(browser,role){
  const roles=role==='owner'?['owner']:role==='account_admin'?['account_admin','admin']:role==='dual'?['teacher','campus_admin']:
   role==='teacher'?['teacher']:role==='reviewer'?['performance_reviewer']:['campus_admin'];
  const organizationWide=role==='owner'||role==='account_admin';
- const identity={display_name:'虚构操作员',roles,campus_id:organizationWide?null:'north',campus_name:organizationWide?null:'虚构北校区',teacher_campus_name:'虚构南校区',web_hour_unit_scale:100,web_face_enabled:false};
+ const identity={display_name:'虚构操作员',roles,campus_id:organizationWide?null:'north',campus_name:organizationWide?null:'虚构北校区',teacher_campus_name:'虚构南校区',web_hour_unit_scale:100,web_face_enabled:role==='teacher'};
  const campus=[{id:'north',name:'虚构北校区'},{id:'south',name:'虚构南校区'}];
  const student={student_id:'s',name:'虚构学生',class_id:'c',class_name:'虚构班',balance_units:1000};
  const teacherRoster=[student,{...student,class_id:'c2',class_name:'虚构另一班'},
@@ -21,8 +21,10 @@ async function scenario(browser,role){
   {id:'later',class_name:'虚构稍后开课班',course_name:'虚构数学课',teacher_names:'虚构任课教师',state:'scheduled',starts_at:now+3600,ends_at:now+5400,expected_count:4,arrived_count:0},
  ];
  const teacherLessonDate='2026-11-17';
+ const teacherCheckinOpens=Date.parse(teacherLessonDate+'T09:30:00+08:00')/1000;
  const teacherLessonItem={...campusLessons[0],id:'teacher-lesson',class_name:'虚构教师签到课',
-  starts_at:Date.parse(teacherLessonDate+'T10:00:00+08:00')/1000,ends_at:Date.parse(teacherLessonDate+'T11:30:00+08:00')/1000};
+  starts_at:teacherCheckinOpens+1800,ends_at:teacherCheckinOpens+7200,checkin_opens_at:teacherCheckinOpens,
+  checkin_closes_at:Date.parse('2026-11-18T00:00:00+08:00')/1000};
  const registration={month:'2026-11',campuses:campus,enrollments:[],renewals:[],summary:{pending_enrollment_bonuses:0}};
  const snapshot={start:'2026-10-01',end:'2026-10-31',total_cents:900,items:[{display_name:'虚构教师',total_cents:900,lessons:[{starts_at:1791000000,class_name:'虚构班',duration_minutes:90,arrived_count:3,rate_cents:300,total_cents:900}]}]};
  page.on('pageerror',error=>errors.push(error.message));
@@ -75,7 +77,7 @@ async function scenario(browser,role){
    '/v1/fee-reviews/review':{version:1,snapshot},
    '/v1/teacher/lessons':{date:new URL(request.url()).searchParams.get('date'),items:
     new URL(request.url()).searchParams.get('date')===teacherLessonDate?[teacherLessonItem]:[]},
-   '/v1/teacher/lessons/teacher-lesson':{lesson:teacherLessonItem,students:[]},
+   '/v1/teacher/lessons/teacher-lesson':{lesson:teacherLessonItem,students:[{...student,expected:true,status:'missing',face_registered:true}]},
    '/v1/teacher/students':{items:role==='teacher'?teacherRoster:[student]},
    '/v1/teacher/students/s/class-options':{student:{name:'虚构学生',version:2,balance_units:3500},deductions:[],
     classes:[{id:'advanced',name:'虚构进阶班',course_name:'虚构课程'}]},
@@ -206,11 +208,19 @@ async function scenario(browser,role){
    assert.equal(await lowHours.evaluate(button=>document.activeElement===button),true);
    assert.deepEqual(writes,[]);
    const tabs=page.getByRole('navigation',{name:'常用页面'});
+   await page.clock.install({time:new Date((teacherCheckinOpens-60)*1000)});
+   await page.clock.pauseAt(new Date((teacherCheckinOpens-1)*1000));
    await page.locator('#teacher-date-options summary').click();
    await page.getByLabel('课堂日期',{exact:true}).fill(teacherLessonDate);
    await page.getByRole('button',{name:'查看课堂',exact:true}).click();
    await page.getByRole('button',{name:'查看虚构教师签到课签到',exact:true}).click();
    await page.getByRole('heading',{name:'虚构教师签到课',exact:true}).waitFor();
+   const checkinButton=page.getByRole('button',{name:'为虚构学生人脸签到',exact:true});
+   assert.equal(await checkinButton.isDisabled(),true);
+   assert.equal(await page.locator('.teacher-checkin-reason').textContent(),'09:30 开放签到');
+   await page.clock.runFor(1000);
+   assert.equal(await checkinButton.isEnabled(),true);
+   assert.equal(await page.locator('.teacher-checkin-reason').isHidden(),true);
    await page.getByRole('button',{name:'返回上一页'}).click();
    await page.getByRole('button',{name:'查看虚构教师签到课签到',exact:true}).waitFor();
    assert.equal(await page.locator('#teacher-date-input').inputValue(),teacherLessonDate);

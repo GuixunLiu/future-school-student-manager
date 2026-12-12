@@ -99,6 +99,29 @@ async function teacherDashboard(day=teacherDay||chinaToday()){
   shortcuts:['students','my-fees','payroll'],
  });
 }
+
+function updateTeacherCheckinButtons(lesson,controls,panel){
+ if(!controls.length)return;
+ const opens=Number(lesson.checkin_opens_at??lesson.starts_at)*1000;
+ const day=chinaDateKey(new Date(lesson.starts_at*1000));
+ const closes=(lesson.checkin_closes_at!=null?lesson.checkin_closes_at*1000:lesson.flexible_checkin?lesson.ends_at*1000:
+  Date.parse(day+'T00:00:00+08:00')+86400000);
+ function update(){
+  if(!panel.isConnected)return;
+  const now=Date.now(),before=now<opens,after=now>=closes;
+  const message=before?(lesson.flexible_checkin?'周末签到尚未开放':lessonTime(opens/1000)+' 开放签到'):
+   after?(lesson.flexible_checkin?'周末签到已结束':'课堂当天的签到已结束'):'';
+  for(const {face,reason} of controls){
+   face.disabled=Boolean(message);reason.hidden=!message;
+   if(reason.textContent!==message)reason.textContent=message;
+   if(message)face.setAttribute('aria-describedby',reason.id);
+   else face.removeAttribute('aria-describedby');
+  }
+  if(!after)setTimeout(update,Math.min(30000,(before?opens:closes)-now));
+ }
+ update();
+}
+
 async function teacherLesson(lessonId,originPanel=null){
  const data=await api('/v1/teacher/lessons/'+encodeURIComponent(lessonId));
  if(originPanel&&!originPanel.isConnected)return;
@@ -129,7 +152,7 @@ async function teacherLesson(lessonId,originPanel=null){
  actions.append(refresh);
  heading.append(copy,actions);
  const table=node('table'),head=node('thead'),headRow=node('tr');table.setAttribute('aria-label','学生签到名单');for(const label of ['学生','签到状态',lesson.annual_fee_class?'本次扣课':'剩余课时','操作']){const cell=node('th',label);cell.scope='col';headRow.append(cell);}head.append(headRow);const body=node('tbody');
- const entries=[];
+ const entries=[],checkinControls=[];
  for(const student of data.students){const row=node('tr'),name=node('td',undefined,'student-name');name.textContent=student.name;const status=node('td'),[label,className]=attendanceLabel(student);status.append(node('span',label,className));const balance=node('td',lesson.annual_fee_class?'0 课时':teacherLessonHours(student.balance_units),lesson.annual_fee_class?'annual-fee-attendance':undefined),operations=node('td'),buttons=node('div',undefined,'attendance-actions');
   if(student.temporary_transfer_to){
    const starts=student.temporary_target_starts_at,ends=student.temporary_target_ends_at;
@@ -143,22 +166,10 @@ async function teacherLesson(lessonId,originPanel=null){
     const face=button('人脸签到',()=>openTeacherFaceCheckin(student,lesson),'gold');
     face.dataset.action='face-checkin';face.dataset.studentId=student.student_id;
     face.setAttribute('aria-label','为'+student.name+'人脸签到');
-    if(webFaceEnabled()){
-     const starts=new Date(lesson.starts_at*1000);
-     const now=Date.now(),before=now<starts.getTime();
-     if(lesson.flexible_checkin){
-      face.disabled=before||now>=lesson.ends_at*1000;
-      if(face.disabled)face.title=before?'周末签到尚未开放':'周末签到已结束';
-     }else{
-      const wrongDay=chinaDateKey(starts)!==chinaToday();
-      face.disabled=wrongDay||before;
-      if(face.disabled)face.title=wrongDay?'仅限上课当天人脸签到':'课程开始后才能人脸签到';
-     }
-    }
     buttons.append(face);
-    if(face.disabled){
-     const reason=node('small',face.title,'teacher-checkin-reason');reason.id='checkin-reason-'+student.student_id;
-     face.setAttribute('aria-describedby',reason.id);face.removeAttribute('title');buttons.append(reason);
+    if(webFaceEnabled()){
+     const reason=node('small',undefined,'teacher-checkin-reason');reason.id='checkin-reason-'+student.student_id;
+     buttons.append(reason);checkinControls.push({face,reason});
     }
    }
    const leave=button('请假',()=>openTeacherLeave(student),'secondary');
@@ -213,6 +224,7 @@ async function teacherLesson(lessonId,originPanel=null){
  const counts=countCards(attendanceCounts(data.students));
  counts.classList.add('teacher-lesson-totals');
  $('main').replaceChildren(heading,counts,panel);
+ updateTeacherCheckinButtons(lesson,checkinControls,panel);
  return true;
 }
 function temporaryTransferPath(lesson,student){

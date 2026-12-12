@@ -27,6 +27,7 @@ from .runtime_wechat import WechatAttendance
 
 
 CHINA_TZ = timezone(timedelta(hours=8))
+TEACHER_CHECKIN_LEAD_SECONDS = 30 * 60
 MIN_UNITS = -1_000_000
 MAX_UNITS = 10_000_000
 REGULAR_SCHEDULE_DAYS = 14
@@ -3509,7 +3510,9 @@ class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, Ca
                 LEFT JOIN classes inbound_class ON inbound_class.org_id=sl.org_id AND inbound_class.id=sl.class_id
                 WHERE ls.org_id=%s AND ls.lesson_id=%s ORDER BY s.name,s.id''',
                 (actor['id'], actor['org_id'], lesson_id)).fetchall()
-            return {'lesson': dict(lesson), 'students': [dict(row) for row in students]}
+            opens_at, closes_at = self._teacher_checkin_window(lesson)
+            return {'lesson': dict(lesson, checkin_opens_at=opens_at, checkin_closes_at=closes_at),
+                    'students': [dict(row) for row in students]}
         return self.command(token, 'user', run)
 
     def _write_student_face_profile(self, db, actor, student, data, *, lesson_id=None, class_id=None):
@@ -3609,17 +3612,27 @@ class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, Ca
             raise Problem(404, 'lesson_student_missing', '未找到该课堂的在读学生')
         return lesson, student
 
+    @staticmethod
+    def _teacher_checkin_window(lesson):
+        starts_at = lesson['starts_at']
+        if lesson['flexible_checkin']:
+            return starts_at, lesson['ends_at']
+        day_start = datetime.fromtimestamp(starts_at, CHINA_TZ).replace(hour=0, minute=0, second=0, microsecond=0)
+        return (max(starts_at - TEACHER_CHECKIN_LEAD_SECONDS, int(day_start.timestamp())),
+                int((day_start + timedelta(days=1)).timestamp()))
+
     def _teacher_face_attendance(self, db, actor, lesson, student_id):
         now = self.clock()
         if lesson['state'] != 'scheduled':
             raise Problem(409, 'lesson_unavailable', '该课堂已取消')
+        opens_at, closes_at = self._teacher_checkin_window(lesson)
         if lesson['flexible_checkin']:
-            if not lesson['starts_at'] <= now < lesson['ends_at']:
+            if not opens_at <= now < closes_at:
                 raise Problem(409, 'checkin_window_closed', '当前不在本次签到的开放时间内')
         else:
-            if now < lesson['starts_at']:
-                raise Problem(409, 'future_checkin', '课程开始后才能录入人脸或签到')
-            if datetime.fromtimestamp(now, CHINA_TZ).date() != datetime.fromtimestamp(lesson['starts_at'], CHINA_TZ).date():
+            if now < opens_at:
+                raise Problem(409, 'future_checkin', '上课当天，最早可在开课前30分钟录入人脸或签到')
+            if now >= closes_at:
                 raise Problem(409, 'lesson_day', '课堂人脸录入和签到仅限课堂当天')
         fact = self._lesson_student(db, actor['org_id'], lesson['id'], student_id, allow_unreviewed_balance=True)
         if not fact:

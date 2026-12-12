@@ -2736,7 +2736,7 @@ class RuntimeBusinessTests(PermissionAlignmentChecks, unittest.TestCase):
         self.store.admin_face_profile(ADMIN_TOKEN, 'student-a', face_profile())
         self.assert_problem(409, 'face_not_recognized', self.store.teacher_face_checkin,
                             USER_TOKEN, 'lesson-a', face_checkin('web-face-unknown', face_frames(1)))
-        self.store.clock = lambda: 50
+        self.store.clock = lambda: 100 - 30 * 60 - 1
         self.assert_problem(409, 'future_checkin', self.store.teacher_face_checkin,
                             USER_TOKEN, 'lesson-a', face_checkin('web-face-future'))
         self.store.clock = lambda: 1000
@@ -2746,6 +2746,45 @@ class RuntimeBusinessTests(PermissionAlignmentChecks, unittest.TestCase):
                             USER_TOKEN, 'lesson-a', face_checkin('web-face-cancelled'))
         self.assertEqual(0, self.read('SELECT count(*) AS n FROM attendance_events')['n'])
         self.assertEqual(10, self.read("SELECT units FROM student_balances WHERE student_id='student-a'")['units'])
+
+    def test_teacher_checkin_and_enrollment_open_thirty_minutes_before_the_regular_lesson(self):
+        starts = int(datetime.fromisoformat('2026-12-12T08:30:00+08:00').timestamp())
+        midnight = int(datetime.fromisoformat('2026-12-13T00:00:00+08:00').timestamp())
+        opens = starts - 1800
+        with psycopg.connect(self.conninfo) as connection:
+            connection.execute("UPDATE lessons SET starts_at=%s,ends_at=%s WHERE id='lesson-a'", (starts, starts + 5400))
+            connection.execute('UPDATE auth_sessions SET expires_at=%s', (midnight + 3600,))
+        self.store.face_key = FACE_KEY
+        profile = dict(face_profile(), student_id='student-a', identity_confirmed=True)
+        self.store.clock = lambda: opens - 1
+        lesson = self.store.teacher_lesson(USER_TOKEN, 'lesson-a')['lesson']
+        self.assertEqual((opens, midnight), (lesson['checkin_opens_at'], lesson['checkin_closes_at']))
+        self.assert_problem(409, 'future_checkin', self.store.teacher_face_profile, USER_TOKEN, 'lesson-a', profile)
+        self.assert_problem(409, 'future_checkin', self.store.teacher_face_checkin, USER_TOKEN, 'lesson-a', face_checkin())
+        self.assertEqual(0, self.read('SELECT count(*) AS n FROM attendance_events')['n'])
+        self.store.clock = lambda: opens
+        self.assertEqual('student-a', self.store.teacher_face_profile(USER_TOKEN, 'lesson-a', profile)['student_id'])
+        result = self.store.teacher_face_checkin(USER_TOKEN, 'lesson-a', face_checkin())
+        self.assertEqual(('arrived', 9), (result['status'], result['balance_units']))
+        self.store.clock = lambda: midnight
+        self.assert_problem(409, 'lesson_day', self.store.teacher_face_checkin, USER_TOKEN,
+                            'lesson-a', face_checkin('face-next-day'))
+
+    def test_flexible_web_face_checkin_retains_its_configured_window(self):
+        self.store.face_key = FACE_KEY
+        self.store.admin_face_profile(ADMIN_TOKEN, 'student-a', face_profile())
+        with psycopg.connect(self.conninfo) as connection:
+            connection.execute("INSERT INTO lesson_flexible_checkins VALUES ('org-fiction','lesson-a')")
+        self.store.clock = lambda: 99
+        lesson = self.store.teacher_lesson(USER_TOKEN, 'lesson-a')['lesson']
+        self.assertEqual((100, 200), (lesson['checkin_opens_at'], lesson['checkin_closes_at']))
+        self.assert_problem(409, 'checkin_window_closed', self.store.teacher_face_checkin, USER_TOKEN,
+                            'lesson-a', face_checkin('flexible-too-early'))
+        self.store.clock = lambda: 200
+        self.assert_problem(409, 'checkin_window_closed', self.store.teacher_face_checkin, USER_TOKEN,
+                            'lesson-a', face_checkin('flexible-too-late'))
+        self.store.clock = lambda: 100
+        self.assertEqual('arrived', self.store.teacher_face_checkin(USER_TOKEN, 'lesson-a', face_checkin())['status'])
 
     def test_face_checkin_cannot_sign_in_another_registered_student(self):
         self.store.face_key = FACE_KEY
