@@ -1312,6 +1312,282 @@ INSERT INTO schema_migrations VALUES('runtime-student-face-avatars-v1',
 """
 
 
+PRODUCT_RULES_VERSION = 'runtime-registration-policy-v1'
+PRODUCT_RULES_SCHEMA = """
+CREATE TABLE attendance_fix_requests (
+    id TEXT PRIMARY KEY, org_id TEXT NOT NULL,campus_id TEXT NOT NULL,lesson_id TEXT NOT NULL,student_id TEXT NOT NULL,
+    requester_id TEXT NOT NULL,requested_at BIGINT NOT NULL,reason TEXT NOT NULL,
+    from_status TEXT NOT NULL CHECK(from_status IN ('missing','arrived','leave')),
+    original_revision INT NOT NULL, charge_units INT NOT NULL CHECK(charge_units>=0),
+    status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','approved','rejected')),
+    decided_by TEXT,decided_at BIGINT,decision_reason TEXT,event_id TEXT,
+    payroll_difference BOOLEAN NOT NULL DEFAULT FALSE,
+    FOREIGN KEY(org_id,lesson_id) REFERENCES lessons(org_id,id),
+    FOREIGN KEY(org_id,student_id) REFERENCES students(org_id,id),
+    FOREIGN KEY(org_id,campus_id) REFERENCES campuses(org_id,id),
+    FOREIGN KEY(org_id,requester_id) REFERENCES users(org_id,id),
+    FOREIGN KEY(org_id,decided_by) REFERENCES users(org_id,id),
+    CHECK(decided_by IS NULL OR decided_by<>requester_id)
+);
+CREATE UNIQUE INDEX attendance_fix_pending ON attendance_fix_requests(org_id,lesson_id,student_id) WHERE status='pending';
+CREATE TABLE campus_reward_reviewers (
+    org_id TEXT NOT NULL,campus_id TEXT NOT NULL,user_id TEXT NOT NULL,
+    PRIMARY KEY(org_id,campus_id),
+    FOREIGN KEY(org_id,campus_id) REFERENCES campuses(org_id,id),
+    FOREIGN KEY(org_id,user_id) REFERENCES users(org_id,id)
+);
+CREATE TABLE campus_reward_rules (
+    id TEXT PRIMARY KEY, org_id TEXT NOT NULL, campus_id TEXT NOT NULL,
+    starts_on DATE NOT NULL, enrollment_cents INT NOT NULL CHECK(enrollment_cents BETWEEN 0 AND 100000000),
+    renewal_cents INT NOT NULL CHECK(renewal_cents BETWEEN 0 AND 100000000),
+    referral_percent INT NOT NULL CHECK(referral_percent BETWEEN 0 AND 100),
+    created_by TEXT, created_at BIGINT NOT NULL,
+    UNIQUE(org_id,campus_id,starts_on),
+    FOREIGN KEY(org_id,campus_id) REFERENCES campuses(org_id,id),
+    FOREIGN KEY(org_id,created_by) REFERENCES users(org_id,id)
+);
+INSERT INTO campus_reward_rules
+SELECT 'default-'||id,org_id,id,DATE '1970-01-01',
+       CASE WHEN name IN ('庆云','庆云校区') THEN 10000 ELSE 0 END,
+       CASE WHEN name IN ('庆云','庆云校区') THEN 5000 ELSE 0 END,50,NULL,EXTRACT(EPOCH FROM clock_timestamp())::BIGINT
+FROM campuses WHERE name IN ('庆云','庆云校区','德州','德州校区');
+CREATE TABLE enrollment_payments (
+    enrollment_id TEXT PRIMARY KEY REFERENCES enrollment_records(id),
+    org_id TEXT NOT NULL, amount_cents INTEGER NOT NULL CHECK(amount_cents BETWEEN 0 AND 1000000000),
+    note TEXT NOT NULL, recorded_by TEXT NOT NULL, recorded_at BIGINT NOT NULL,
+    FOREIGN KEY(org_id,recorded_by) REFERENCES users(org_id,id),
+    CHECK(amount_cents>0 OR length(trim(note))>0)
+);
+CREATE TRIGGER enrollment_payments_immutable BEFORE UPDATE OR DELETE ON enrollment_payments
+    FOR EACH ROW EXECUTE FUNCTION prevent_immutable_mutation();
+CREATE TRIGGER campus_rules_immutable BEFORE UPDATE OR DELETE ON campus_reward_rules
+    FOR EACH ROW EXECUTE FUNCTION prevent_immutable_mutation();
+ALTER TABLE enrollment_bonus_claims ADD COLUMN rule_id TEXT REFERENCES campus_reward_rules(id),
+    ADD COLUMN awaiting_rule BOOLEAN NOT NULL DEFAULT FALSE;
+DO $$
+DECLARE old_check TEXT;
+BEGIN
+    SELECT conname INTO STRICT old_check FROM pg_constraint WHERE conrelid='renewal_records'::regclass
+        AND contype='c' AND pg_get_constraintdef(oid) LIKE '%followup_teacher_id%'
+        AND pg_get_constraintdef(oid) LIKE '%renewal_bonus_cents%';
+    EXECUTE format('ALTER TABLE renewal_records DROP CONSTRAINT %I',old_check);
+END $$;
+ALTER TABLE renewal_records ADD CHECK (renewal_bonus_cents=0 OR (followup_teacher_id IS NOT NULL AND amount_cents>0)),
+    ADD COLUMN rule_id TEXT REFERENCES campus_reward_rules(id);
+CREATE TABLE pending_renewal_rules (
+    renewal_id TEXT PRIMARY KEY REFERENCES renewal_records(id),
+    rule_id TEXT REFERENCES campus_reward_rules(id)
+);
+ALTER TABLE users ADD COLUMN activation_expires_at BIGINT;
+INSERT INTO schema_migrations VALUES('runtime-registration-policy-v1', EXTRACT(EPOCH FROM clock_timestamp())::BIGINT);
+"""
+
+
+RECONCILIATION_VERSION = 'runtime-reconciliation-v1'
+RECONCILIATION_SCHEMA = """
+CREATE TABLE receipt_refunds (
+    id TEXT PRIMARY KEY, org_id TEXT NOT NULL, campus_id TEXT NOT NULL, student_id TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK(kind IN ('enrollment','renewal')),
+    receipt_id TEXT NOT NULL, source_ref TEXT NOT NULL, original_month TEXT NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('pending','approved','rejected','posted')),
+    amount_cents INTEGER NOT NULL CHECK(amount_cents>0),
+    purchased_units INTEGER NOT NULL CHECK(purchased_units>=0),
+    gifted_units INTEGER NOT NULL CHECK(gifted_units>=0),
+    balance_revision INTEGER NOT NULL, requested_by TEXT NOT NULL, requested_at BIGINT NOT NULL, reason TEXT NOT NULL,
+    reviewed_by TEXT, reviewed_at BIGINT, review_note TEXT, posted_by TEXT,posted_at BIGINT,proof TEXT,
+    original JSONB NOT NULL,
+    FOREIGN KEY(org_id,campus_id) REFERENCES campuses(org_id,id),
+    FOREIGN KEY(org_id,student_id) REFERENCES students(org_id,id),
+    FOREIGN KEY(org_id,requested_by) REFERENCES users(org_id,id),
+    FOREIGN KEY(org_id,reviewed_by) REFERENCES users(org_id,id),
+    FOREIGN KEY(org_id,posted_by) REFERENCES users(org_id,id),
+    UNIQUE(org_id,proof), CHECK(reviewed_by IS NULL OR reviewed_by<>requested_by),
+    CHECK((status='posted')=(proof IS NOT NULL AND posted_at IS NOT NULL))
+);
+CREATE UNIQUE INDEX refund_one_open ON receipt_refunds(org_id,kind,receipt_id) WHERE status IN ('pending','approved');
+CREATE INDEX refunds_month ON receipt_refunds(org_id,posted_at,campus_id);
+CREATE TABLE payroll_questions (
+    org_id TEXT NOT NULL, month TEXT NOT NULL, teacher_id TEXT NOT NULL,
+    question TEXT NOT NULL, asked_at BIGINT NOT NULL, answer TEXT, answered_at BIGINT, answered_by TEXT,
+    PRIMARY KEY(org_id,month,teacher_id),
+    FOREIGN KEY(org_id,month,teacher_id) REFERENCES payroll_statements(org_id,month,teacher_id),
+    FOREIGN KEY(org_id,answered_by) REFERENCES users(org_id,id),
+    CHECK(answered_by IS NULL OR answered_by<>teacher_id)
+);
+CREATE TABLE course_account_links (
+    org_id TEXT NOT NULL, campus_id TEXT NOT NULL, person_id TEXT NOT NULL,
+    student_id TEXT NOT NULL, linked_at BIGINT NOT NULL, linked_by TEXT NOT NULL,
+    PRIMARY KEY(org_id,student_id),
+    FOREIGN KEY(org_id,campus_id) REFERENCES campuses(org_id,id),
+    FOREIGN KEY(org_id,student_id) REFERENCES students(org_id,id),
+    FOREIGN KEY(org_id,linked_by) REFERENCES users(org_id,id)
+);
+CREATE INDEX course_account_person ON course_account_links(org_id,campus_id,person_id);
+INSERT INTO schema_migrations VALUES('runtime-reconciliation-v1', EXTRACT(EPOCH FROM clock_timestamp())::BIGINT);
+"""
+
+
+PRIVACY_VERSION = 'runtime-privacy-v1'
+PRIVACY_SCHEMA = """
+ALTER TABLE parent_student_bindings ADD COLUMN attendance_enabled BOOLEAN NOT NULL DEFAULT TRUE;
+ALTER TABLE face_profiles ADD COLUMN avatar_consent_ref TEXT;
+ALTER TABLE face_profiles ADD COLUMN avatar_revision INTEGER NOT NULL DEFAULT 0;
+INSERT INTO schema_migrations VALUES('runtime-privacy-v1', EXTRACT(EPOCH FROM clock_timestamp())::BIGINT);
+"""
+
+
+FOLLOWUPS_VERSION = 'runtime-low-hours-followups-v1'
+FOLLOWUPS_SCHEMA = """
+CREATE TABLE low_hours_followups (
+    id TEXT PRIMARY KEY,
+    org_id TEXT NOT NULL,
+    student_id TEXT NOT NULL,
+    class_id TEXT NOT NULL,
+    teacher_id TEXT NOT NULL,
+    actor_id TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('contacted','considering','callback','declined')),
+    next_date DATE,
+    note TEXT NOT NULL,
+    created_at BIGINT NOT NULL,
+    closed_at BIGINT,
+    renewal_id TEXT,
+    position BIGINT GENERATED ALWAYS AS IDENTITY,
+    FOREIGN KEY(org_id,student_id) REFERENCES student_balances(org_id,student_id),
+    FOREIGN KEY(org_id,class_id) REFERENCES classes(org_id,id),
+    FOREIGN KEY(org_id,teacher_id) REFERENCES users(org_id,id),
+    FOREIGN KEY(org_id,actor_id) REFERENCES users(org_id,id)
+);
+CREATE INDEX low_hours_recent ON low_hours_followups(org_id,student_id,position DESC);
+INSERT INTO schema_migrations VALUES('runtime-low-hours-followups-v1', EXTRACT(EPOCH FROM clock_timestamp())::BIGINT);
+"""
+
+
+RECEIPT_DATES_VERSION = 'runtime-receipt-dates-v1'
+RECEIPT_DATES_SCHEMA = """
+ALTER TABLE enrollment_payments ADD COLUMN paid_on DATE;
+ALTER TABLE renewal_records ADD COLUMN paid_on DATE;
+INSERT INTO schema_migrations VALUES('runtime-receipt-dates-v1', EXTRACT(EPOCH FROM clock_timestamp())::BIGINT);
+"""
+
+
+ROSTER_START_VERSION = 'runtime-roster-start-v1'
+ROSTER_START_SCHEMA = """
+ALTER TABLE student_class_enrollments ADD COLUMN roster_from BIGINT;
+INSERT INTO schema_migrations VALUES('runtime-roster-start-v1', EXTRACT(EPOCH FROM clock_timestamp())::BIGINT);
+"""
+
+
+SELECT_SUBSTITUTE_VERSION = 'runtime-select-substitute-v1'
+SELECT_SUBSTITUTE_SCHEMA = """
+ALTER TABLE lesson_substitutions ADD COLUMN replaced_teacher_id TEXT,
+    ADD FOREIGN KEY(org_id,replaced_teacher_id) REFERENCES users(org_id,id);
+ALTER TABLE cross_campus_lesson_requests ADD COLUMN replaced_teacher_id TEXT,
+    ADD FOREIGN KEY(org_id,replaced_teacher_id) REFERENCES users(org_id,id);
+CREATE OR REPLACE VIEW effective_lesson_teachers AS
+    SELECT lt.org_id, lt.lesson_id, lt.user_id, FALSE AS is_substitute
+    FROM lesson_teachers lt
+    WHERE NOT EXISTS (
+        SELECT 1 FROM lesson_substitutions s WHERE s.org_id=lt.org_id AND s.lesson_id=lt.lesson_id
+          AND (s.replaced_teacher_id=lt.user_id OR (s.replaced_teacher_id IS NULL AND NOT lt.is_co_teacher))
+    )
+    UNION ALL
+    SELECT org_id, lesson_id, user_id, TRUE FROM lesson_substitutions;
+INSERT INTO schema_migrations VALUES('runtime-select-substitute-v1', EXTRACT(EPOCH FROM clock_timestamp())::BIGINT);
+"""
+
+
+BONUS_REVIEW_VERSION = 'runtime-bonus-review-v1'
+BONUS_REVIEW_SCHEMA = """
+CREATE TABLE enrollment_bonus_exchanges (
+    enrollment_id TEXT NOT NULL REFERENCES enrollment_bonus_claims(enrollment_id),
+    revision INTEGER NOT NULL CHECK(revision > 0),
+    org_id TEXT NOT NULL,
+    actor_id TEXT NOT NULL,
+    action TEXT NOT NULL CHECK(action IN ('returned','supplemented')),
+    note TEXT NOT NULL CHECK(length(trim(note)) BETWEEN 1 AND 400),
+    created_at BIGINT NOT NULL,
+    PRIMARY KEY(enrollment_id,revision),
+    FOREIGN KEY(org_id,actor_id) REFERENCES users(org_id,id),
+    CHECK((revision % 2 = 1) = (action = 'returned'))
+);
+CREATE TRIGGER bonus_exchanges_immutable BEFORE UPDATE OR DELETE ON enrollment_bonus_exchanges
+    FOR EACH ROW EXECUTE FUNCTION prevent_immutable_mutation();
+INSERT INTO schema_migrations VALUES('runtime-bonus-review-v1', EXTRACT(EPOCH FROM clock_timestamp())::BIGINT);
+"""
+
+
+REWARD_ADJUSTMENTS_VERSION = 'runtime-reward-adjustments-v1'
+REWARD_ADJUSTMENTS_SCHEMA = """
+CREATE TABLE reward_adjustment_events (
+    org_id TEXT NOT NULL, campus_id TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK(kind IN ('enrollment','renewal')),
+    receipt_id TEXT NOT NULL, revision INTEGER NOT NULL CHECK(revision > 0),
+    month TEXT NOT NULL, actor_id TEXT NOT NULL, created_at BIGINT NOT NULL,
+    action TEXT NOT NULL CHECK(action IN ('requested','approved','rejected','withdrawn')),
+    previous_cents INTEGER NOT NULL CHECK(previous_cents BETWEEN 0 AND 100000000),
+    proposed_cents INTEGER NOT NULL CHECK(proposed_cents BETWEEN 0 AND 100000000),
+    reason TEXT NOT NULL CHECK(length(trim(reason)) BETWEEN 1 AND 400),
+    PRIMARY KEY(org_id,kind,receipt_id,revision),
+    FOREIGN KEY(org_id,campus_id) REFERENCES campuses(org_id,id),
+    FOREIGN KEY(org_id,actor_id) REFERENCES users(org_id,id),
+    CHECK(previous_cents<>proposed_cents),
+    CHECK((revision % 2 = 1) = (action='requested'))
+);
+CREATE INDEX reward_adjustment_month ON reward_adjustment_events(org_id,month,kind,receipt_id);
+CREATE TRIGGER reward_adjustments_immutable BEFORE UPDATE OR DELETE ON reward_adjustment_events
+    FOR EACH ROW EXECUTE FUNCTION prevent_immutable_mutation();
+CREATE VIEW approved_reward_amounts AS
+    SELECT DISTINCT ON (org_id,kind,receipt_id) org_id,kind,receipt_id,proposed_cents AS cents
+    FROM reward_adjustment_events WHERE action='approved'
+    ORDER BY org_id,kind,receipt_id,revision DESC;
+INSERT INTO schema_migrations VALUES('runtime-reward-adjustments-v1', EXTRACT(EPOCH FROM clock_timestamp())::BIGINT);
+"""
+
+
+LOGIN_UPGRADE_VERSION = 'runtime-login-upgrade-v1'
+LOGIN_UPGRADE_SCHEMA = """
+ALTER TABLE users ADD COLUMN legacy_password BOOLEAN NOT NULL DEFAULT FALSE;
+UPDATE users u SET legacy_password=TRUE WHERE NOT u.password_reset_required
+    AND EXISTS (SELECT 1 FROM user_credentials c WHERE c.org_id=u.org_id AND c.user_id=u.id);
+INSERT INTO schema_migrations VALUES('runtime-login-upgrade-v1', EXTRACT(EPOCH FROM clock_timestamp())::BIGINT);
+"""
+
+
+TRANSFER_CAPACITY_VERSION = 'runtime-transfer-capacity-v1'
+TRANSFER_CAPACITY_SCHEMA = """
+ALTER TABLE classes ADD COLUMN transfer_capacity INTEGER CHECK (transfer_capacity > 0);
+INSERT INTO schema_migrations VALUES('runtime-transfer-capacity-v1', EXTRACT(EPOCH FROM clock_timestamp())::BIGINT);
+"""
+
+
+CLASS_HANDOVER_VERSION = 'runtime-class-handover-v1'
+CLASS_HANDOVER_SCHEMA = """
+ALTER TABLE lesson_teachers ADD COLUMN handover_retained BOOLEAN NOT NULL DEFAULT FALSE;
+CREATE TABLE class_handovers (
+    id TEXT PRIMARY KEY,
+    org_id TEXT NOT NULL,
+    campus_id TEXT NOT NULL,
+    class_id TEXT NOT NULL,
+    outgoing_id TEXT NOT NULL,
+    incoming_id TEXT NOT NULL CHECK (incoming_id <> outgoing_id),
+    effective_at BIGINT NOT NULL,
+    created_by TEXT NOT NULL,
+    created_at BIGINT NOT NULL,
+    reason TEXT NOT NULL CHECK (length(trim(reason)) BETWEEN 1 AND 200),
+    status TEXT NOT NULL CHECK (status IN ('pending','applied','cancelled','blocked')),
+    blocked_reason TEXT,
+    FOREIGN KEY(org_id,class_id) REFERENCES classes(org_id,id),
+    FOREIGN KEY(org_id,campus_id) REFERENCES campuses(org_id,id),
+    FOREIGN KEY(org_id,outgoing_id) REFERENCES users(org_id,id),
+    FOREIGN KEY(org_id,incoming_id) REFERENCES users(org_id,id),
+    FOREIGN KEY(org_id,created_by) REFERENCES users(org_id,id)
+);
+CREATE UNIQUE INDEX class_handovers_open ON class_handovers(org_id,class_id) WHERE status IN ('pending','blocked');
+CREATE INDEX class_handovers_due ON class_handovers(org_id,effective_at) WHERE status='pending';
+INSERT INTO schema_migrations VALUES('runtime-class-handover-v1', EXTRACT(EPOCH FROM clock_timestamp())::BIGINT);
+"""
+
+
 def upgrade_staff_schema(connection):
     """Apply runtime migrations in a transaction on an initialized database."""
     with connection.transaction():
@@ -1350,7 +1626,19 @@ def upgrade_staff_schema(connection):
                                 (WEEKLY_PLAN_LEADS_VERSION, WEEKLY_PLAN_LEADS_SCHEMA),
                                 (TEACHER_PLAN_ACCOUNT_EXTENSIONS_VERSION, TEACHER_PLAN_ACCOUNT_EXTENSIONS_SCHEMA),
                                 (REGISTRATION_GIFT_HOURS_VERSION, REGISTRATION_GIFT_HOURS_SCHEMA),
-                                (STUDENT_FACE_AVATARS_VERSION, STUDENT_FACE_AVATARS_SCHEMA)):
+                                (STUDENT_FACE_AVATARS_VERSION, STUDENT_FACE_AVATARS_SCHEMA),
+                                (PRODUCT_RULES_VERSION, PRODUCT_RULES_SCHEMA),
+                                (RECONCILIATION_VERSION, RECONCILIATION_SCHEMA),
+                                (PRIVACY_VERSION, PRIVACY_SCHEMA),
+                                (FOLLOWUPS_VERSION, FOLLOWUPS_SCHEMA),
+                                (RECEIPT_DATES_VERSION, RECEIPT_DATES_SCHEMA),
+                                (ROSTER_START_VERSION, ROSTER_START_SCHEMA),
+                                (SELECT_SUBSTITUTE_VERSION, SELECT_SUBSTITUTE_SCHEMA),
+                                (BONUS_REVIEW_VERSION, BONUS_REVIEW_SCHEMA),
+                                (REWARD_ADJUSTMENTS_VERSION, REWARD_ADJUSTMENTS_SCHEMA),
+                                (LOGIN_UPGRADE_VERSION, LOGIN_UPGRADE_SCHEMA),
+                                (TRANSFER_CAPACITY_VERSION, TRANSFER_CAPACITY_SCHEMA),
+                                (CLASS_HANDOVER_VERSION, CLASS_HANDOVER_SCHEMA)):
             if not connection.execute('SELECT 1 FROM schema_migrations WHERE version=%s', (version,)).fetchone():
                 connection.execute(schema)
 
@@ -1370,7 +1658,7 @@ def full_schema():
             + KPI_FORMER_STAFF_SCHEMA + TEACHER_FILING_EXTENSIONS_SCHEMA + REGISTRATION_REWARDS_SCHEMA
             + HISTORICAL_REGISTRATIONS_SCHEMA + HISTORICAL_REWARDS_SCHEMA + HISTORICAL_MONTH_DETAILS_SCHEMA
             + LESSON_TEACHER_FEE_OVERRIDES_SCHEMA + STUDENT_LONG_ABSENCES_SCHEMA + WEEKLY_PLAN_LEADS_SCHEMA
-            + TEACHER_PLAN_ACCOUNT_EXTENSIONS_SCHEMA + REGISTRATION_GIFT_HOURS_SCHEMA + STUDENT_FACE_AVATARS_SCHEMA)
+            + TEACHER_PLAN_ACCOUNT_EXTENSIONS_SCHEMA + REGISTRATION_GIFT_HOURS_SCHEMA + STUDENT_FACE_AVATARS_SCHEMA + PRODUCT_RULES_SCHEMA + RECONCILIATION_SCHEMA + PRIVACY_SCHEMA + FOLLOWUPS_SCHEMA + RECEIPT_DATES_SCHEMA + ROSTER_START_SCHEMA + SELECT_SUBSTITUTE_SCHEMA + BONUS_REVIEW_SCHEMA + REWARD_ADJUSTMENTS_SCHEMA + LOGIN_UPGRADE_SCHEMA + TRANSFER_CAPACITY_SCHEMA + CLASS_HANDOVER_SCHEMA)
 
 
 REQUIRED_MIGRATIONS = ('fresh-start-runtime-v2', STAFF_FEATURES_VERSION,
@@ -1384,9 +1672,9 @@ REQUIRED_MIGRATIONS = ('fresh-start-runtime-v2', STAFF_FEATURES_VERSION,
                        REGISTRATION_REWARDS_VERSION, HISTORICAL_REGISTRATIONS_VERSION, HISTORICAL_REWARDS_VERSION,
                        HISTORICAL_MONTH_DETAILS_VERSION, LESSON_TEACHER_FEE_OVERRIDES_VERSION,
                        STUDENT_LONG_ABSENCES_VERSION, WEEKLY_PLAN_LEADS_VERSION, TEACHER_PLAN_ACCOUNT_EXTENSIONS_VERSION,
-                       REGISTRATION_GIFT_HOURS_VERSION, STUDENT_FACE_AVATARS_VERSION)
+                       REGISTRATION_GIFT_HOURS_VERSION, STUDENT_FACE_AVATARS_VERSION, PRODUCT_RULES_VERSION, RECONCILIATION_VERSION, PRIVACY_VERSION, FOLLOWUPS_VERSION, RECEIPT_DATES_VERSION, ROSTER_START_VERSION, SELECT_SUBSTITUTE_VERSION, BONUS_REVIEW_VERSION, REWARD_ADJUSTMENTS_VERSION, LOGIN_UPGRADE_VERSION, TRANSFER_CAPACITY_VERSION, CLASS_HANDOVER_VERSION)
 REQUIRED_TABLES = (*re.findall(r'CREATE TABLE ([a-z_]+)\s*\(', full_schema()), 'effective_device_classes',
-                   'effective_campus_admin_access')
+                   'effective_campus_admin_access', 'approved_reward_amounts')
 
 
 def runtime_readiness(connection):

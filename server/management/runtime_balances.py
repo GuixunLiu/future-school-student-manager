@@ -159,6 +159,8 @@ class BalancePermissions:
                 WHERE org_id=%s AND id=%s FOR UPDATE''', (actor['org_id'], request_id)).fetchone()
             if not row:
                 raise Problem(404, 'balance_request_missing', '未找到调整申请')
+            if row['requested_by']==actor['id']:
+                raise Problem(403,'own_request','不能审核本人提交的课时调整申请')
             if row['status'] != 'pending' or row['version'] != data['expected_version']:
                 raise Problem(409, 'balance_request_changed', '申请状态已变化，请刷新后核对')
             result = None

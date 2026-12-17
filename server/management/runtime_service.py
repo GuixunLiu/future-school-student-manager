@@ -18,12 +18,14 @@ from psycopg.types.json import Jsonb
 from business.security import ITERATIONS, identifier, new_token, password_hash, token_digest, valid_token, verify_password
 from business.store import Problem, uid
 from .runtime_faces import FACE_MODEL, FaceCipher, checked_avatar, validate_frames, verify_face
-from .runtime_permissions import CampusPermissions, DEFAULT_ACCOUNT_PASSWORD
+from .runtime_permissions import CampusPermissions, _lock_staff_roles, account_secret, activation_receipt, is_blocked_password, validate_new_password
 from .runtime_balances import BalancePermissions
+from .runtime_course_accounts import CourseAccounts
+from .runtime_refunds import ReceiptRefunds
 from .runtime_staff_workflows import StaffWorkflows
 from .runtime_workbench import RENEWAL_DETAIL_GIFTS, RENEWAL_DETAIL_SOURCE, RENEWAL_REPORT_SOURCE, RENEWAL_REPORT_TIME, Workbench
 from .runtime_kpi import KpiReports
-from .runtime_wechat import WechatAttendance
+from .runtime_wechat import APPLICATION_LIFETIME, WechatAttendance
 
 
 CHINA_TZ = timezone(timedelta(hours=8))
@@ -56,13 +58,13 @@ def registration_digest(action, data):
 
 
 def account_password_command_digest(action, data, actor):
-    payload = dict(data, password=data.get('password') or DEFAULT_ACCOUNT_PASSWORD)
+    payload = dict(data, password=data.get('password') or None)
     salt = canonical_digest(action, [actor['org_id'], actor['id'], data['command_ref']])
     digest = canonical_digest(action, payload)
     return hashlib.pbkdf2_hmac('sha256', bytes.fromhex(digest), bytes.fromhex(salt), ITERATIONS).hex()
 
 
-class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, CampusPermissions, WechatAttendance):
+class RuntimeStore(ReceiptRefunds, CourseAccounts, Workbench, KpiReports, StaffWorkflows, BalancePermissions, CampusPermissions, WechatAttendance):
     def __init__(self, conninfo, clock=None, *, face_key=None, regular_charge_units=1,
                  teacher_roster_editing=False, teacher_roster_face_classes=(), wechat=None):
         self.conninfo = conninfo
@@ -92,7 +94,7 @@ class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, Ca
         if selected_campus is not None and selected != 'campus_admin':
             raise Problem(403, 'workbench_campus_unavailable', '仅校区管理员身份可以选择校区')
         if token.startswith('wxu_'):
-            row = db.execute('''SELECT u.id,u.org_id,u.login,u.display_name,s.id AS session_id,o.owner_manages_operations,
+            row = db.execute('''SELECT u.id,u.org_id,u.login,u.display_name,u.legacy_password,s.id AS session_id,o.owner_manages_operations,
                     a.role AS staff_role,a.campus_id,cp.name AS staff_campus_name,
                     ARRAY(SELECT r.role FROM roles r WHERE r.org_id=u.org_id AND r.user_id=u.id) AS roles,
                     EXISTS(SELECT 1 FROM organization_staff_access own WHERE own.org_id=u.org_id
@@ -101,7 +103,7 @@ class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, Ca
                 JOIN organizations o ON o.id=u.org_id
                 LEFT JOIN organization_staff_access a ON a.org_id=u.org_id AND a.user_id=u.id
                 LEFT JOIN campuses cp ON cp.org_id=a.org_id AND cp.id=a.campus_id
-                WHERE s.token_hash=%s AND s.revoked_at IS NULL AND s.expires_at>%s AND u.active=TRUE''',
+                WHERE s.token_hash=%s AND s.revoked_at IS NULL AND s.expires_at>%s AND u.active=TRUE AND NOT u.password_reset_required''',
                 (digest, now)).fetchone()
             if row:
                 roles = set(row['roles'])
@@ -201,7 +203,9 @@ class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, Ca
         allowed = db.execute('''SELECT 1 FROM effective_lesson_teachers lt
             LEFT JOIN teacher_classes tc ON tc.org_id=lt.org_id AND tc.user_id=lt.user_id AND tc.class_id=%s
             WHERE lt.org_id=%s AND lt.user_id=%s AND lt.lesson_id=%s
-              AND (lt.is_substitute OR tc.class_id IS NOT NULL)''',
+              AND (lt.is_substitute OR tc.class_id IS NOT NULL OR EXISTS (SELECT 1 FROM lesson_teachers retained
+                      WHERE retained.org_id=lt.org_id AND retained.lesson_id=lt.lesson_id
+                        AND retained.user_id=lt.user_id AND retained.handover_retained))''',
             (class_id, actor['org_id'], actor['id'], lesson_id)).fetchone()
         if not allowed:
             raise Problem(403, 'lesson_scope', '只能操作本人授课班级的本节课')
@@ -244,7 +248,7 @@ class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, Ca
              actor['kind'], actor['id'], reason, now))
         return units, previous_revision + 1
 
-    def login(self, organization, login, password, source):
+    def login(self, organization, login, password, source, *, activation_password=None):
         now = self.clock()
         buckets = [('ip:' + token_digest(source), 30), ('account:' + token_digest(login), 5)]
         result, failure = None, None
@@ -252,13 +256,16 @@ class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, Ca
             with connection.transaction():
                 db = connection
                 db.execute('DELETE FROM runtime_login_limits WHERE window_start<%s AND blocked_until<%s', (now - 86400, now))
+                # Serialize concurrent attempts before reading either counter, including the first failure.
+                for bucket,_ in sorted(buckets):
+                    db.execute('SELECT pg_advisory_xact_lock(hashtextextended(%s,0))',('runtime-login-limit:'+bucket,))
                 limits = [(bucket, maximum, db.execute('SELECT * FROM runtime_login_limits WHERE bucket=%s', (bucket,)).fetchone()) for bucket, maximum in buckets]
                 if any(row and row['blocked_until'] > now for _, _, row in limits):
                     failure = Problem(429, 'login_limited', '尝试过于频繁，请稍后再试')
                 else:
                     candidates = db.execute('''SELECT u.* FROM organizations o JOIN users u ON u.org_id=o.id
                         WHERE u.login=%s AND (%s='' OR o.slug=%s) AND u.active=TRUE
-                        ORDER BY u.org_id LIMIT 9 FOR KEY SHARE OF u''', (login, organization, organization)).fetchall()
+                        ORDER BY u.org_id LIMIT 9 FOR UPDATE OF u''', (login, organization, organization)).fetchall()
                     if not candidates or len(candidates) > 8:
                         verify_password(password, None, enforce_length=False)
                         candidates = []
@@ -268,7 +275,10 @@ class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, Ca
                                                 (row['org_id'], row['id'])).fetchone()
                         if verify_password(password, credential['password_hash'] if credential else None,
                                            enforce_length=False):
-                            matches.append(row)
+                            activating = row['password_reset_required'] and (row['activation_expires_at'] or 0)>now
+                            if (activation_password is not None and activating) or (
+                                    activation_password is None and not row['password_reset_required'] and not is_blocked_password(password)):
+                                matches.append(row)
                     if len(matches) != 1:
                         for bucket, maximum, row in limits:
                             fresh = not row or now - row['window_start'] >= 300
@@ -280,6 +290,15 @@ class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, Ca
                         failure = Problem(401, 'invalid_login', '账号或密码不正确')
                     else:
                         user = matches[0]
+                        if activation_password is not None:
+                            validate_new_password(activation_password)
+                            if activation_password == password:
+                                raise Problem(422,'same_password','个人密码不能与激活码相同')
+                            key = user['org_id'],user['id']
+                            db.execute('UPDATE user_credentials SET password_hash=%s,changed_at=%s WHERE org_id=%s AND user_id=%s',
+                                       (password_hash(activation_password,enforce_length=False),now,*key))
+                            db.execute('UPDATE users SET password_reset_required=FALSE,legacy_password=FALSE,activation_expires_at=NULL WHERE org_id=%s AND id=%s',key)
+                            self._revoke_user_sessions(db,*key,now)
                         db.execute('DELETE FROM runtime_login_limits WHERE bucket=%s', (buckets[1][0],))
                         db.execute('DELETE FROM auth_sessions WHERE expires_at<=%s', (now,))
                         db.execute('''DELETE FROM auth_sessions WHERE token_hash IN
@@ -303,6 +322,7 @@ class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, Ca
         def run(db, actor):
             self._require_campus_operations(actor, read_only=True)
             rows = db.execute('''SELECT s.id,s.name,s.external_ref,s.active,
+                    coalesce(ec.annual_only,FALSE) AS annual_fee_class,
                     COALESCE(ec.class_ids,'{}') AS class_ids,
                     COALESCE(ec.class_names,'{}') AS class_names,
                     COALESCE(ec.course_names,'{}') AS course_names,
@@ -312,10 +332,11 @@ class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, Ca
                     NOT shared.other_campus AS editable,
                     COALESCE(sv.version,0) AS version,fp.model_version AS face_model_version,
                     (fp.id IS NOT NULL) AS face_registered,
-                    s.active AND fp.avatar_ciphertext IS NOT NULL AS face_avatar
+                    s.active AND fp.avatar_consent_ref IS NOT NULL AND fp.avatar_ciphertext IS NOT NULL AS face_avatar
                 FROM students s
                 LEFT JOIN LATERAL (
-                    SELECT array_agg(e.class_id ORDER BY c.name,c.id) AS class_ids,
+                    SELECT bool_and(EXISTS(SELECT 1 FROM annual_program_classes ac WHERE ac.org_id=c.org_id AND ac.class_id=c.id)) AS annual_only,
+                        array_agg(e.class_id ORDER BY c.name,c.id) AS class_ids,
                         array_agg(c.name ORDER BY c.name,c.id) AS class_names,
                         array_agg(co.name ORDER BY c.name,c.id) AS course_names
                     FROM student_class_enrollments e
@@ -336,6 +357,9 @@ class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, Ca
                 ORDER BY s.active DESC,s.name,s.id''',
                 (actor.get('campus_id'), actor.get('campus_id'), actor.get('campus_id'),
                  actor.get('campus_id'), actor['org_id'], actor.get('campus_id'))).fetchall()
+            if 'owner' in actor['roles']:
+                for row in rows:
+                    row['face_avatar'] = False
             return {'items': [dict(row) for row in rows]}
         return self.command(token, 'user', run)
 
@@ -370,11 +394,17 @@ class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, Ca
             LEFT JOIN lesson_charge_rules cr ON cr.org_id=l.org_id AND cr.lesson_id=l.id
             WHERE e.org_id=%s AND e.student_id=%s AND e.left_at IS NULL
               AND l.state='scheduled' AND l.starts_at>%s
+              AND (e.roster_from IS NULL OR l.starts_at>=e.roster_from)
               AND (%s::text IS NULL OR l.class_id=%s)
             ORDER BY l.starts_at,l.id'''
         if lock:
             lesson_query += ' FOR UPDATE OF l'
         lessons = db.execute(lesson_query, (actor['org_id'], student_id, now, class_id, class_id)).fetchall()
+        return {'student': dict(student), 'server_time': now,
+                **self._roster_plan(db, actor, student_id, lessons)}
+
+    @staticmethod
+    def _roster_plan(db, actor, student_id, lessons):
         ready, skipped, already = [], [], []
         for lesson in lessons:
             roster = db.execute('''SELECT student_id,charge_units FROM lesson_students
@@ -400,14 +430,13 @@ class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, Ca
                                     observed_charge_units=charge_units))
                 continue
             ready.append(dict(base, charge_units=charge_units[0]))
-        return {'student': dict(student), 'server_time': now,
-                'ready_lessons': ready, 'skipped_lessons': skipped,
+        return {'ready_lessons': ready, 'skipped_lessons': skipped,
                 'already_present_lessons': already,
                 'ready_count': len(ready), 'skipped_count': len(skipped),
                 'already_present_count': len(already)}
 
     def _remove_pristine_future_rosters(self, db, org_id, student_id, class_id, now, *,
-                                        starts_from=None, ends_before=None, finalized_ranges=()):
+                                        starts_from=None, ends_before=None, finalized_ranges=(), preview=False):
         first = now + 1 if starts_from is None else starts_from
         rows = db.execute('''SELECT l.id,l.starts_at,ar.status,ar.revision,ar.last_event_id,
                 EXISTS(SELECT 1 FROM lesson_student_temporary_transfers t WHERE t.org_id=ls.org_id
@@ -432,6 +461,9 @@ class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, Ca
             if any(start <= row['starts_at'] < end for start, end in finalized_ranges):
                 finalized.append(row['id'])
                 continue
+            if preview:
+                removed.append(row['id'])
+                continue
             db.execute('''DELETE FROM attendance_records
                 WHERE org_id=%s AND lesson_id=%s AND student_id=%s''',
                 (org_id, row['id'], student_id))
@@ -439,6 +471,10 @@ class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, Ca
                 WHERE org_id=%s AND lesson_id=%s AND student_id=%s''',
                 (org_id, row['id'], student_id))
             removed.append(row['id'])
+        if preview:
+            return dict(removed_lesson_ids=removed,retained_processed_lesson_ids=retained,
+                        retained_finalized_lesson_ids=finalized,
+                        lessons=[{k:r[k] for k in ('id','starts_at','status','temporary_transfer','revision')} for r in rows])
         return {'removed_lesson_ids': removed, 'retained_processed_lesson_ids': retained,
                 'retained_finalized_lesson_ids': finalized}
 
@@ -585,10 +621,17 @@ class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, Ca
                     co.name AS course_name,co.active AS course_active,co.unit_price_cents
                 FROM classes c JOIN courses co ON co.org_id=c.org_id AND co.id=c.course_id
                 WHERE c.org_id=%s AND c.campus_id=%s AND c.archived_at IS NULL ORDER BY c.name,c.id''', scope).fetchall()
-            result['teachers'] = db.execute('''SELECT u.id,u.display_name,u.login,cp.campus_id
-                FROM teacher_campuses cp JOIN users u ON u.org_id=cp.org_id AND u.id=cp.user_id AND u.active
+            result['teachers'] = db.execute('''SELECT u.id,u.display_name,u.login,%s::text AS campus_id
+                FROM users u
                 JOIN roles r ON r.org_id=u.org_id AND r.user_id=u.id AND r.role='teacher'
-                WHERE cp.org_id=%s AND cp.campus_id=%s ORDER BY u.display_name,u.id''', scope).fetchall()
+                LEFT JOIN teacher_campuses cp ON cp.org_id=u.org_id AND cp.user_id=u.id
+                WHERE u.org_id=%s AND u.active AND (cp.campus_id=%s OR EXISTS (
+                    SELECT 1 FROM teacher_classes tc JOIN classes c
+                      ON c.org_id=tc.org_id AND c.id=tc.class_id
+                    WHERE tc.org_id=u.org_id AND tc.user_id=u.id
+                      AND c.campus_id=%s AND c.archived_at IS NULL))
+                GROUP BY u.id ORDER BY u.display_name,u.id''',
+                (campus_id, org_id, campus_id, campus_id)).fetchall()
             if kind == 'renewal':
                 result['students'] = db.execute('''SELECT s.id,s.name,s.external_ref,s.active,
                         array_agg(c.id ORDER BY c.name,c.id) AS class_ids,
@@ -608,7 +651,23 @@ class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, Ca
             return result
         return self.command(token, 'user', run)
 
-    def admin_create_student(self, token, data):
+    @staticmethod
+    def _check_shared_reference(db, actor, data, campus_id, *, enrollment):
+        # Check the other registration type only within the permitted campus.
+        org, source = actor['org_id'], data['source_ref'].strip()
+        if not campus_id or not source:
+            return
+        db.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))",
+                   (json.dumps(['registration-source',org,campus_id,source]),))
+        query = ("SELECT 1 FROM renewal_records WHERE org_id=%s AND campus_id=%s AND source_ref=%s"
+                 if enrollment else """SELECT 1 FROM enrollment_records e JOIN classes c
+                     ON c.org_id=e.org_id AND c.id=e.class_id
+                     WHERE e.org_id=%s AND c.campus_id=%s AND e.source_ref=%s""")
+        if db.execute(query,(org,campus_id,source)).fetchone() and data.get('shared_source_confirmed') is not True:
+            kind = '续费' if enrollment else '纳新'
+            raise Problem(409,'shared_registration_source',f'本校区已有一笔{kind}使用这个凭证编号。请核对原单，避免重复登记。')
+
+    def admin_create_student(self, token, data, *, check_only=False):
         reference = data['command_ref']
         gifted_units = data.get('gifted_units', 0)
         digest = registration_digest('admin_create_student', data)
@@ -621,13 +680,18 @@ class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, Ca
                 self._require_campus_match(actor, data['campus_id'])
             self._lock_command(db, actor, reference)
             self._lock_lesson_schedule(db, actor['org_id'])
-            class_row = db.execute('SELECT id,name FROM classes WHERE org_id=%s AND id=%s AND campus_id=%s',
-                                   (actor['org_id'], data['class_id'], actor['campus_id'])).fetchone()
-            if not class_row:
-                raise Problem(404, 'class_missing', '未找到入班班级')
+            class_row = self._entry_class(db, actor, data['class_id'], False)
             prior = self._prior(db, actor, reference, digest)
+            if check_only:
+                return {'found':bool(prior),'receipt':prior}
             if prior:
                 return prior
+            linked = data.get('linked_student_id')
+            if linked:
+                info = self._course_accounts(db,actor,linked)
+                source = next(r for r in info['items'] if r['id']==linked)
+                if info['version']!=data.get('account_version') or source['name']!=data['name'].strip():
+                    raise Problem(409,'account_changed','关联档案已变化，请重新核对学生和课程')
             if (type(gifted_units) is not int or not 0 <= gifted_units <= MAX_UNITS
                     or data['opening_units'] - gifted_units < MIN_UNITS):
                 raise Problem(422, 'invalid_gifted_units', '请核对购买、赠送和期初入账课时')
@@ -659,6 +723,8 @@ class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, Ca
             now = self.clock()
             if data['occurred_at'] > now + 120:
                 raise Problem(409, 'enrollment_clock', '招新时间超前，请核对业务发生时间')
+            paid_on = self._receipt_date(data,now)
+            self._check_shared_reference(db,actor,data,actor['campus_id'],enrollment=True)
             student_id, enrollment_id = uid(), uid()
             db.execute('''INSERT INTO students(id,org_id,name,external_ref,active)
                 VALUES(%s,%s,%s,%s,TRUE)''',
@@ -675,18 +741,18 @@ class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, Ca
                 VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)''',
                 (enrollment_id, actor['org_id'], student_id, data['class_id'],
                  data['occurred_at'], data['source_ref'], actor['id'], now, *referral, grade, contact, gifted_units))
+            amount, note = data.get('amount_cents'), data.get('payment_note','').strip()
+            if amount is not None:
+                if type(amount) is not int or not 0 <= amount <= 1000000000 or (amount == 0 and not note):
+                    raise Problem(422,'payment_invalid','请核对实收金额，零元须填写原因')
+                db.execute("""INSERT INTO enrollment_payments
+                           (enrollment_id,org_id,amount_cents,note,recorded_by,recorded_at,paid_on)
+                           VALUES(%s,%s,%s,%s,%s,%s,%s)""",
+                           (enrollment_id,actor['org_id'],amount,note,actor['id'],now,paid_on))
             self._record_enrollment_bonus(db, actor, enrollment_id, data['occurred_at'])
-            added = db.execute('''WITH enrolled AS (
-                INSERT INTO lesson_students(org_id,class_id,lesson_id,student_id,expected,charge_units)
-                SELECT l.org_id,l.class_id,l.id,%s,TRUE,cr.charge_units
-                FROM lessons l JOIN class_schedule_templates st ON st.org_id=l.org_id AND st.id=l.schedule_id
-                JOIN lesson_charge_rules cr ON cr.org_id=l.org_id AND cr.lesson_id=l.id
-                WHERE l.org_id=%s AND l.class_id=%s AND st.automatic_charge_units IS NOT NULL
-                  AND l.state='scheduled' AND l.starts_at>GREATEST(%s,%s)
-                RETURNING org_id,lesson_id,student_id)
-                INSERT INTO attendance_records(org_id,lesson_id,student_id,status,revision,last_event_id,updated_at)
-                SELECT org_id,lesson_id,student_id,'missing',0,NULL,%s FROM enrolled''',
-                (student_id, actor['org_id'], data['class_id'], now, data['occurred_at'], now)).rowcount
+            roster = self._entry_roster(db, actor, data['class_id'], now, student_id=student_id,
+                                        occurred_at=data['occurred_at'])
+            added = roster['added_lessons']
             response = {'accepted': True, 'duplicate': False, 'student_id': student_id,
                         'enrollment_id': enrollment_id, 'ledger_id': ledger_id,
                         'class_id': data['class_id'], 'class_name': class_row['name'],
@@ -694,13 +760,18 @@ class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, Ca
                         'opening_units': data['opening_units'], 'gifted_units': gifted_units,
                         'balance_units': data['opening_units'], 'balance_revision': 1,
                         'occurred_at': data['occurred_at'], 'source_ref': data['source_ref'],
-                        'lesson_rosters_changed': bool(added), 'audited': True}
+                        'lesson_rosters_changed': bool(added), 'lesson_count': added, 'lesson_details': roster['lesson_details'],
+                        'amount_cents': amount, 'paid_on':paid_on, 'audited': True}
+            if linked:
+                self._link_course_account(db,actor,linked,student_id,info)
+                self._audit(db,actor,'course_account_link',linked,{'target_id':student_id,'enrollment_id':enrollment_id},now)
             self._audit(db, actor, 'admin_student_enrolled', enrollment_id,
                         {'student_id': student_id, 'class_id': data['class_id'],
                          'name': data['name'], 'external_ref': data['external_ref'],
                          'opening_units': data['opening_units'], 'gifted_units': gifted_units,
                          'occurred_at': data['occurred_at'],
                          'source_ref': data['source_ref'], 'reason': data['reason'],
+                         'amount_cents':amount,'paid_on':paid_on,'shared_source_confirmed':bool(data.get('shared_source_confirmed')),
                          'lesson_rosters_changed': bool(added)}, now)
             self._save_command(db, actor, reference, digest, response, now)
             return response
@@ -829,7 +900,7 @@ class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, Ca
         self._save_command(db, actor, reference, digest, response, now)
         return response
 
-    def admin_renewal(self, token, data):
+    def admin_renewal(self, token, data, *, check_only=False):
         reference = data['command_ref']
         gifted_units = data.get('gifted_units', 0)
         digest = registration_digest('admin_renewal', data)
@@ -871,6 +942,8 @@ class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, Ca
             self._require_campus_match(actor, campus_id)
             # Permission and current student state are rechecked even for retries.
             prior = self._prior(db, actor, reference, digest)
+            if check_only:
+                return {'found':bool(prior),'receipt':prior}
             if prior:
                 return prior
             if type(gifted_units) is not int or not 0 <= gifted_units <= data['units_added']:
@@ -888,18 +961,28 @@ class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, Ca
             now = self.clock()
             if data['occurred_at'] > now + 120:
                 raise Problem(409, 'renewal_clock', '续费时间超前，请核对业务发生时间')
+            paid_on = self._receipt_date(data,now)
+            self._check_shared_reference(db,actor,data,campus_id,enrollment=False)
             units = student['units'] + data['units_added']
             if not MIN_UNITS <= units <= MAX_UNITS:
                 raise Problem(409, 'balance_limit', '续费后余额超出允许范围，请核对课时')
             followup_teacher = data.get('followup_teacher_id') if data['amount_cents'] > 0 else None
             if data['amount_cents'] > 0 and not followup_teacher:
                 raise Problem(422, 'renewal_followup_required', '请为实收续费选择跟进老师')
-            bonus = RENEWAL_BONUS_CENTS if followup_teacher else 0
+            rule = self._reward_rule(db, actor, campus_id, data['occurred_at']) if followup_teacher else None
+            awaiting_rule = bool(followup_teacher and not rule and actor.get('owner_manages_operations'))
+            bonus = (rule['renewal_cents'] if rule else
+                     RENEWAL_BONUS_CENTS if followup_teacher and not awaiting_rule else 0)
             if followup_teacher:
-                self._scope_teachers(db, dict(actor, campus_id=campus_id), (followup_teacher,))
                 if not db.execute("""SELECT 1 FROM users u JOIN roles r ON r.org_id=u.org_id AND r.user_id=u.id
-                    WHERE u.org_id=%s AND u.id=%s AND u.active AND r.role='teacher'""",
-                    (actor['org_id'], followup_teacher)).fetchone():
+                    WHERE u.org_id=%s AND u.id=%s AND u.active AND r.role='teacher' AND (
+                      EXISTS (SELECT 1 FROM teacher_campuses cp
+                        WHERE cp.org_id=u.org_id AND cp.user_id=u.id AND cp.campus_id=%s)
+                      OR EXISTS (SELECT 1 FROM teacher_classes tc JOIN classes c
+                        ON c.org_id=tc.org_id AND c.id=tc.class_id
+                        WHERE tc.org_id=u.org_id AND tc.user_id=u.id
+                          AND c.campus_id IS NOT DISTINCT FROM %s AND c.archived_at IS NULL))""",
+                    (actor['org_id'], followup_teacher, campus_id, campus_id)).fetchone():
                     raise Problem(422, 'renewal_followup_invalid', '请选择在用的教师账号')
                 bonus_month = datetime.fromtimestamp(data['occurred_at'], CHINA_TZ).date().isoformat()[:7]
                 self._lock_workbench_payroll(db, actor['org_id'], bonus_month)
@@ -907,11 +990,16 @@ class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, Ca
             revision = student['revision'] + 1
             db.execute('''INSERT INTO renewal_records
                 (id,org_id,student_id,course_id,units_added,amount_cents,unit_price_cents,
-                 occurred_at,source_ref,actor_id,reason,created_at,campus_id,followup_teacher_id,renewal_bonus_cents,gifted_units)
-                VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)''',
+                 occurred_at,source_ref,actor_id,reason,created_at,campus_id,followup_teacher_id,renewal_bonus_cents,gifted_units,rule_id,paid_on)
+                VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)''',
                 (renewal_id, actor['org_id'], data['student_id'], data['course_id'], data['units_added'],
                  data['amount_cents'], data['unit_price_cents'], data['occurred_at'],
-                 data['source_ref'], actor['id'], data['reason'], now, campus_id, followup_teacher, bonus, gifted_units))
+                 data['source_ref'], actor['id'], data['reason'], now, campus_id, followup_teacher, bonus, gifted_units,rule and rule['id'],paid_on))
+            if awaiting_rule:
+                db.execute('INSERT INTO pending_renewal_rules(renewal_id) VALUES(%s)', (renewal_id,))
+            db.execute('''UPDATE low_hours_followups SET closed_at=%s,renewal_id=%s
+                WHERE org_id=%s AND student_id=%s AND closed_at IS NULL''',
+                (now, renewal_id, actor['org_id'], data['student_id']))
             db.execute('''UPDATE student_balances SET units=%s,revision=%s,updated_at=%s
                 WHERE org_id=%s AND student_id=%s AND revision=%s''',
                 (units, revision, now, actor['org_id'], data['student_id'], student['revision']))
@@ -943,7 +1031,7 @@ class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, Ca
                         'unit_price_cents': data['unit_price_cents'],
                         'previous_balance_units': student['units'], 'balance_units': units,
                         'balance_revision': revision, 'occurred_at': data['occurred_at'],
-                        'source_ref': data['source_ref'], 'campus_id': campus_id, 'notification_tasks': len(bindings),
+                        'source_ref': data['source_ref'], 'campus_id': campus_id, 'paid_on':paid_on, 'notification_tasks': len(bindings),
                         'followup_teacher_id': followup_teacher, 'renewal_bonus_cents': bonus,
                         'notification_status': 'pending' if bindings else 'no_active_bindings',
                         'wechat_sending_enabled': False, 'audited': True}
@@ -953,6 +1041,7 @@ class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, Ca
                          'unit_price_cents': data['unit_price_cents'],
                          'previous_balance_units': student['units'], 'balance_units': units,
                          'occurred_at': data['occurred_at'], 'source_ref': data['source_ref'],
+                         'paid_on':paid_on,'shared_source_confirmed':bool(data.get('shared_source_confirmed')),
                          'reason': data['reason'], 'notification_tasks': len(bindings)}, now)
             self._save_command(db, actor, reference, digest, response, now)
             return response
@@ -1132,7 +1221,15 @@ class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, Ca
     def admin_classes(self, token):
         def run(db, actor):
             self._require_campus_operations(actor, read_only=True)
-            rows = db.execute('''SELECT c.id,c.name,c.course_id,c.campus_id,c.joint_teaching,co.name AS course_name,
+            if 'owner' not in actor['roles']:
+                self._lock_lesson_schedule(db, actor['org_id'])
+                self._apply_due_handovers(db,actor['org_id'],self.clock())
+            rows = db.execute('''SELECT c.id,c.name,c.course_id,c.campus_id,c.joint_teaching,c.transfer_capacity,co.name AS course_name,
+                    (SELECT json_build_object('id',h.id,'effective_at',h.effective_at,'status',h.status,
+                        'blocked_reason',h.blocked_reason,'outgoing',src.display_name,'incoming',dest.display_name)
+                     FROM class_handovers h JOIN users src ON src.id=h.outgoing_id AND src.org_id=h.org_id
+                     JOIN users dest ON dest.id=h.incoming_id AND dest.org_id=h.org_id
+                     WHERE h.org_id=c.org_id AND h.class_id=c.id AND h.status IN ('pending','blocked')) AS handover,
                     ap.name AS annual_program_name,ap.annual_fee_cents,
                     co.content AS course_content,co.unit_price_cents,co.active AS course_active,
                     COALESCE(cv.version,0) AS version,
@@ -1184,23 +1281,43 @@ class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, Ca
                 self._campus_exists(db, actor['org_id'], campus_id)
             elif actor.get('managed_access'):
                 raise Problem(422, 'class_campus_required', '新班级须选择校区')
-            db.execute('INSERT INTO classes(id,org_id,name,course_id,created_at,campus_id) VALUES(%s,%s,%s,%s,%s,%s)',
-                       (class_id, actor['org_id'], name, course['id'], now, campus_id))
+            db.execute('''INSERT INTO classes(id,org_id,name,course_id,created_at,campus_id,transfer_capacity)
+                       VALUES(%s,%s,%s,%s,%s,%s,%s)''',
+                       (class_id, actor['org_id'], name, course['id'], now, campus_id,data.get('transfer_capacity')))
             response = {'accepted': True, 'duplicate': False, 'class_id': class_id,
                         'name': name, 'course_id': course['id'], 'course_name': course['name'], 'version': 0,
                         'student_count': 0, 'active_student_count': 0, 'teacher_ids': [],
+                        'transfer_capacity': data.get('transfer_capacity'),
                         'balance_changed': False, 'history_changed': False, 'audited': True}
             if data.get('schedule'):
                 response.update(self._start_class_schedule(db, actor, class_id, campus_id, data['schedule'], now))
             self._audit(db, actor, 'admin_class_created', class_id,
                         {'name': name, 'course_id': course['id'], 'course_name': course['name'], 'version': 0,
                          'reason': data['reason'], 'schedule_id': response.get('schedule_id'),
+                         'transfer_capacity': data.get('transfer_capacity'),
                          'schedule_mode': response.get('schedule_mode'), 'teacher_ids': response['teacher_ids'],
                          'balance_changed': False,
                          'history_changed': False}, now)
             self._save_command(db, actor, reference, digest, response, now)
             return response
         return self.command(token, 'user', run)
+
+    def preview_class_schedule(self, token, data):
+        def run(db, actor):
+            self._require_campus_operations(actor)
+            campus_id = data.get('campus_id') or actor.get('campus_id')
+            self._require_campus_match(actor, campus_id)
+            if campus_id:
+                self._campus_exists(db, actor['org_id'], campus_id)
+            elif actor.get('managed_access'):
+                raise Problem(422, 'class_campus_required', '新班级须选择校区')
+            if not data.get('schedule'):
+                raise Problem(422,'invalid_class_schedule','请先填写上课时间')
+            if not db.execute('SELECT 1 FROM courses WHERE org_id=%s AND id=%s AND active',
+                              (actor['org_id'],data['course_id'])).fetchone():
+                raise Problem(404,'course_missing','未找到有效课程')
+            return self._start_class_schedule(db,actor,None,campus_id,data['schedule'],self.clock())
+        return self.command(token,'user',run)
 
     def _start_class_schedule(self, db, actor, class_id, campus_id, schedule, now):
         try:
@@ -1224,7 +1341,7 @@ class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, Ca
         teacher_ids = [teacher_id, second_id] if second_id else [teacher_id]
         org_id = actor['org_id']
         self._scope_teachers(db, actor, teacher_ids)
-        teachers = db.execute('''SELECT u.id,cp.campus_id FROM users u
+        teachers = db.execute('''SELECT u.id,u.display_name,cp.campus_id FROM users u
             JOIN roles r ON r.org_id=u.org_id AND r.user_id=u.id
             LEFT JOIN teacher_campuses cp ON cp.org_id=u.org_id AND cp.user_id=u.id
             WHERE u.org_id=%s AND u.id=ANY(%s) AND r.role='teacher' AND u.active
@@ -1233,6 +1350,38 @@ class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, Ca
             raise Problem(409, 'teacher_scope', '请选择在用的教师账号')
         if second_id and campus_id and any(teacher['campus_id'] != campus_id for teacher in teachers):
             raise Problem(409, 'teacher_scope', '两位教师都须属于班级所在校区')
+        if first.toordinal()>date.max.toordinal()-27 or interval not in (1,2):
+            raise Problem(422, 'invalid_class_schedule', '请核对首节课日期和间隔')
+        # Include regular slots beyond the rolling timetable without creating lessons during preview.
+        projected = set()
+        for assigned_id in teacher_ids:
+            self._materialize_regular_lessons(db,org_id,first,first+timedelta(days=27),now,
+                                             teacher_id=assigned_id,projected=projected)
+        names = {row['id']:row['display_name'] for row in teachers}
+        preview = []
+        for week in range(0,4,interval):
+            day = first + timedelta(weeks=week)
+            starts = int(starts_at.timestamp()) + week*604800
+            ends = starts + duration*60
+            assigned = [teacher_ids[week%2]] if mode=='alternating' else teacher_ids
+            conflicts = []
+            for person in assigned:
+                try:
+                    self._require_teacher_availability(db,org_id,[person],starts,ends)
+                except Problem as error:
+                    if error.code!='teacher_time_conflict':
+                        raise
+                    conflicts.append(names[person])
+                else:
+                    if any(person in ids and a<ends and b>starts for a,b,ids in projected):
+                        conflicts.append(names[person])
+            preview.append({'date':day.isoformat(),'teachers':[names[p] for p in assigned],
+                            'conflicts':conflicts})
+        if class_id is None:
+            return {'items':preview}
+        clash = next((row for row in preview if row['conflicts']),None)
+        if clash:
+            raise Problem(409,'teacher_time_conflict',clash['date']+' · '+'、'.join(clash['conflicts'])+' 已有其他课堂')
         if mode == 'joint':
             db.execute('UPDATE classes SET joint_teaching=TRUE WHERE org_id=%s AND id=%s', (org_id, class_id))
         last = date.fromordinal(min(date.max.toordinal(), first.toordinal() + REGULAR_SCHEDULE_DAYS - 1))
@@ -1268,7 +1417,7 @@ class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, Ca
             self._scope_record(db, actor, 'classes', class_id)
             self._lock_command(db, actor, reference)
             self._lock_lesson_schedule(db, actor['org_id'])
-            class_row = db.execute('''SELECT c.id,c.name,c.course_id,co.name AS course_name
+            class_row = db.execute('''SELECT c.id,c.name,c.course_id,c.transfer_capacity,co.name AS course_name
                 FROM classes c JOIN courses co ON co.org_id=c.org_id AND co.id=c.course_id
                 WHERE c.org_id=%s AND c.id=%s FOR UPDATE OF c''', (actor['org_id'], class_id)).fetchone()
             if not class_row:
@@ -1298,8 +1447,9 @@ class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, Ca
                     SELECT org_id,id,%s FROM lessons WHERE org_id=%s AND class_id=%s AND starts_at<=%s
                     ON CONFLICT(org_id,lesson_id) DO NOTHING''',
                     (class_row['course_id'], actor['org_id'], class_id, now))
-            db.execute('UPDATE classes SET name=%s,course_id=%s WHERE org_id=%s AND id=%s',
-                       (name, course['id'], actor['org_id'], class_id))
+            capacity = data.get('transfer_capacity',class_row['transfer_capacity'])
+            db.execute('UPDATE classes SET name=%s,course_id=%s,transfer_capacity=%s WHERE org_id=%s AND id=%s',
+                       (name, course['id'], capacity, actor['org_id'], class_id))
             db.execute('''INSERT INTO class_versions(org_id,class_id,version,updated_at)
                 VALUES(%s,%s,%s,%s) ON CONFLICT(org_id,class_id) DO UPDATE
                 SET version=EXCLUDED.version,updated_at=EXCLUDED.updated_at''',
@@ -1307,12 +1457,14 @@ class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, Ca
             response = {'accepted': True, 'duplicate': False, 'class_id': class_id,
                         'previous_name': class_row['name'], 'previous_course_id': class_row['course_id'],
                         'previous_course_name': class_row['course_name'], 'course_id': course['id'],
+                        'previous_transfer_capacity': class_row['transfer_capacity'], 'transfer_capacity': capacity,
                         'name': name, 'course_name': course['name'],
                         'previous_version': current_version, 'version': version,
                         'balance_changed': False, 'history_changed': False, 'audited': True}
             self._audit(db, actor, 'admin_class_updated', class_id,
                         {'previous_name': class_row['name'], 'previous_course_id': class_row['course_id'],
                          'previous_course_name': class_row['course_name'], 'course_id': course['id'],
+                         'previous_transfer_capacity': class_row['transfer_capacity'], 'transfer_capacity': capacity,
                          'name': name, 'course_name': course['name'], 'previous_version': current_version,
                          'version': version, 'reason': data['reason'],
                          'balance_changed': False, 'history_changed': False}, now)
@@ -1325,7 +1477,7 @@ class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, Ca
             self._require_account_operations(actor, read_only=True)
             include_staff = bool({'owner', 'account_admin'} & actor['roles'])
             rows = db.execute('''SELECT u.id,u.login,u.display_name,u.active,cp.id AS campus_id,cp.name AS campus_name,
-                    access.role AS staff_role,base.is_teacher,
+                    access.role AS staff_role,base.is_teacher,u.activation_expires_at,u.legacy_password,u.password_reset_required,
                     COALESCE(uv.version,0) AS version,(c.user_id IS NOT NULL) AS password_configured,
                     COALESCE((SELECT array_agg(tc.class_id ORDER BY tc.class_id)
                         FROM teacher_classes tc JOIN classes c ON c.org_id=tc.org_id AND c.id=tc.class_id
@@ -1413,7 +1565,7 @@ class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, Ca
             return prior
         try:
             login = identifier(data['login'])
-            hashed = password_hash(data.get('password') or DEFAULT_ACCOUNT_PASSWORD, enforce_length=False)
+            hashed, code = account_secret(data.get('password'))
         except (AttributeError, ValueError):
             raise Problem(422, 'invalid_account', '账号或密码格式不正确') from None
         display_name, reason = data['display_name'].strip(), data['reason'].strip()
@@ -1446,7 +1598,7 @@ class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, Ca
                      'campus_id': data.get('campus_id'), 'password_recorded': False,
                      'history_changed': False}, now)
         self._save_command(db, actor, reference, digest, response, now)
-        return response
+        return dict(response,**activation_receipt(db,actor['org_id'],user_id,now,code))
 
     def _lock_managed_account(self, db, actor, user_id, *, teacher_only=False):
         account = db.execute('''SELECT u.id,u.login,u.display_name,u.active,
@@ -1528,6 +1680,60 @@ class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, Ca
             return response
         return self.command(token, 'user', run)
 
+    @staticmethod
+    def _account_plan_duties(db, org, user_id):
+        return db.execute("""SELECT a.campus_id,c.name,a.kind FROM (
+            SELECT campus_id,'周计划' AS kind FROM workbench_weekly_plan_leads WHERE org_id=%s AND user_id=%s
+            UNION ALL SELECT campus_id,'校区月报与月计划' FROM workbench_campus_leads WHERE org_id=%s AND user_id=%s
+            ) a JOIN campuses c ON c.id=a.campus_id AND c.org_id=%s ORDER BY c.name,a.kind""",
+            (org,user_id,org,user_id,org)).fetchall()
+
+    def account_handoff(self, token, user_id):
+        def run(db,actor):
+            self._require_account_operations(actor, organization_wide=not actor.get('owner_manages_operations'))
+            user = self._lock_managed_account(db,actor,user_id)
+            org,now,campus = actor['org_id'],self.clock(),actor.get('campus_id')
+            classes = db.execute("""SELECT c.id,c.name,c.campus_id,
+                (SELECT count(*) FROM lessons l JOIN effective_lesson_teachers lt
+                    ON lt.org_id=l.org_id AND lt.lesson_id=l.id AND lt.user_id=t.user_id
+                    WHERE l.org_id=c.org_id AND l.class_id=c.id AND l.state='scheduled' AND l.starts_at>%s) AS future,
+                (SELECT count(*) FROM wechat_parent_applications p WHERE p.org_id=c.org_id AND p.class_id=c.id
+                    AND p.status='pending' AND p.created_at>%s) AS bindings,
+                EXISTS(SELECT 1 FROM class_schedule_templates st WHERE st.org_id=c.org_id AND st.class_id=c.id
+                    AND t.user_id IN (st.teacher_id,st.co_teacher_id)) AS has_template
+                FROM teacher_classes t JOIN classes c ON c.org_id=t.org_id AND c.id=t.class_id
+                WHERE t.org_id=%s AND t.user_id=%s ORDER BY c.name,c.id""",
+                (now,now-APPLICATION_LIFETIME,org,user_id)).fetchall()
+            substitutes = db.execute("""SELECT l.campus_id,l.starts_at,c.name FROM lesson_substitutions s
+                JOIN lessons l ON l.org_id=s.org_id AND l.id=s.lesson_id
+                JOIN classes c ON c.org_id=l.org_id AND c.id=l.class_id
+                WHERE s.org_id=%s AND s.user_id=%s AND l.state='scheduled' AND l.ends_at>%s
+                ORDER BY l.starts_at""",(org,user_id,now)).fetchall()
+            handovers = db.execute("""SELECT h.campus_id,c.name,h.effective_at AS starts_at,'待接手班级' AS kind
+                FROM class_handovers h JOIN classes c ON c.org_id=h.org_id AND c.id=h.class_id
+                WHERE h.org_id=%s AND h.incoming_id=%s AND h.status='pending'
+                UNION ALL SELECT l.campus_id,c.name,l.starts_at,'交接保留课次'
+                FROM lesson_teachers t JOIN lessons l ON l.org_id=t.org_id AND l.id=t.lesson_id
+                JOIN classes c ON c.org_id=l.org_id AND c.id=l.class_id
+                WHERE t.org_id=%s AND t.user_id=%s AND t.handover_retained AND l.state='scheduled'
+                  AND l.ends_at>%s ORDER BY starts_at""",(org,user_id,org,user_id,now)).fetchall()
+            duties = self._account_plan_duties(db,org,user_id)
+            pending = db.execute("""SELECT count(*) AS total FROM (
+                SELECT campus_id FROM student_class_requests WHERE org_id=%s AND requester_id=%s AND status='pending'
+                UNION ALL SELECT campus_id FROM attendance_fix_requests WHERE org_id=%s AND requester_id=%s AND status='pending'
+                UNION ALL SELECT campus_id FROM student_long_absences WHERE org_id=%s AND requester_id=%s AND status='pending'
+                UNION ALL SELECT host_campus_id FROM cross_campus_lesson_requests
+                    WHERE org_id=%s AND (requester_id=%s OR teacher_id=%s) AND status='pending'
+                ) a WHERE %s::text IS NULL OR a.campus_id=%s""",
+                (org,user_id,org,user_id,org,user_id,org,user_id,user_id,campus,campus)).fetchone()['total']
+            def visible(rows):
+                return [row for row in rows if not campus or row['campus_id']==campus]
+            all_items = classes + substitutes + duties + handovers
+            return dict(version=user['version'],classes=visible(classes),substitutes=visible(substitutes),
+                        duties=visible(duties),handovers=visible(handovers),outside=len(all_items)-len(visible(all_items)),
+                        pending=pending,blocked=bool(all_items),active=user['active'])
+        return self.command(token,'user',run)
+
     def admin_set_account_status(self, token, user_id, data):
         payload = dict(data, user_id=user_id)
         reference = data['command_ref']
@@ -1551,11 +1757,19 @@ class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, Ca
                 WHERE org_id=%s AND user_id=%s LIMIT 1''', (actor['org_id'], user_id)).fetchone():
                 raise Problem(409, 'teaching_handoff_required', '该教师仍有任课班级，请先完成任课交接')
             now = self.clock()
+            if not data['active'] and db.execute("""SELECT 1 FROM class_handovers
+                    WHERE org_id=%s AND incoming_id=%s AND status='pending'
+                    UNION ALL SELECT 1 FROM lesson_teachers t JOIN lessons l ON l.org_id=t.org_id AND l.id=t.lesson_id
+                    WHERE t.org_id=%s AND t.user_id=%s AND t.handover_retained AND l.state='scheduled' AND l.ends_at>%s""",
+                    (actor['org_id'],user_id,actor['org_id'],user_id,now)).fetchone():
+                raise Problem(409,'teaching_handoff_required','该教师仍有待接手班级或交接保留课次，请先核对')
             if not data['active'] and db.execute('''SELECT 1 FROM lesson_substitutions s JOIN lessons l
                 ON l.org_id=s.org_id AND l.id=s.lesson_id
                 WHERE s.org_id=%s AND s.user_id=%s AND l.state='scheduled' AND l.ends_at>%s LIMIT 1''',
                 (actor['org_id'], user_id, now)).fetchone():
                 raise Problem(409, 'teaching_handoff_required', '该教师仍有待完成的代课，请先调整代课安排')
+            if not data['active'] and self._account_plan_duties(db,actor['org_id'],user_id):
+                raise Problem(409,'plan_handoff_required','请先移交校区周计划或月度填报责任')
             db.execute('UPDATE users SET active=%s WHERE org_id=%s AND id=%s',
                        (data['active'], actor['org_id'], user_id))
             version = account['version'] + 1
@@ -1580,30 +1794,43 @@ class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, Ca
         return self.command(token, 'user', run)
 
     def admin_reset_account_password(self, token, user_id, data):
-        payload = dict(data, user_id=user_id)
+        operator_password = data.get('operator_password')
+        payload = {k:data[k] for k in ('command_ref','expected_version','reason')}
+        payload.update(user_id=user_id,password=None)
         reference = data['command_ref']
         action = 'admin_reset_account_password'
         legacy_digest = canonical_digest(action, payload)
         def run(db, actor):
             self._require_account_operations(actor, organization_wide=not actor.get('owner_manages_operations'))
+            if data.get('password') is not None:
+                raise Problem(422,'activation_required','请使用一次性激活码，不可代设密码')
+            _lock_staff_roles(db,actor['org_id'])
+            actor = self.authenticate(db,token,'user')
+            self._require_account_operations(actor, organization_wide=not actor.get('owner_manages_operations'))
             digest = account_password_command_digest(action, payload, actor)
             self._lock_command(db, actor, reference)
             account = self._lock_managed_account(db, actor, user_id)
+            if user_id==actor['id']:
+                raise Problem(403,'self_reset','请在个人资料中修改自己的密码')
+            error = self._confirm_password(db,actor,operator_password)
+            if error:
+                return error
+            if is_blocked_password(operator_password):
+                raise Problem(403,'operator_upgrade_required','请先在个人资料中修改自己的常用密码')
             prior = self._prior(db, actor, reference, digest, legacy_digest=legacy_digest)
             if prior:
                 return prior
             if account['version'] != data['expected_version']:
                 raise Problem(409, 'account_changed', '账号已被其他操作更新，请刷新后重新核对')
-            try:
-                hashed = password_hash(data.get('password') or DEFAULT_ACCOUNT_PASSWORD, enforce_length=False)
-            except (AttributeError, ValueError):
-                raise Problem(422, 'invalid_password', '密码格式不正确') from None
+            if account['staff_role']=='account_admin':
+                self._require_other_administrator(db,actor['org_id'],user_id)
+            hashed,code = account_secret(None)
             now = self.clock()
             db.execute('''INSERT INTO user_credentials(org_id,user_id,password_hash,changed_at)
                 VALUES(%s,%s,%s,%s) ON CONFLICT(org_id,user_id) DO UPDATE
                 SET password_hash=EXCLUDED.password_hash,changed_at=EXCLUDED.changed_at''',
                 (actor['org_id'], user_id, hashed, now))
-            db.execute('UPDATE users SET password_reset_required=FALSE WHERE org_id=%s AND id=%s',
+            db.execute('UPDATE users SET password_reset_required=FALSE,legacy_password=FALSE,activation_expires_at=NULL WHERE org_id=%s AND id=%s',
                        (actor['org_id'], user_id))
             version = account['version'] + 1
             db.execute('''INSERT INTO user_versions(org_id,user_id,version,updated_at)
@@ -1623,12 +1850,34 @@ class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, Ca
                          'sessions_revoked': revoked, 'reason': data['reason'],
                          'history_changed': False}, now)
             self._save_command(db, actor, reference, digest, response, now)
-            return response
-        return self.command(token, 'user', run)
+            return dict(response,**activation_receipt(db,actor['org_id'],user_id,now,code))
+        result = self.command(token,'user',run)
+        if isinstance(result,Problem):
+            raise result
+        return result
 
-    def admin_teachers(self, token):
+    def admin_teachers(self, token, campus_id=None):
         def run(db, actor):
             self._require_campus_operations(actor, read_only=True)
+            if campus_id:
+                self._require_campus_match(actor, campus_id)
+                rows = db.execute('''SELECT u.id,u.display_name,u.login,%s::text AS campus_id,
+                        COALESCE(array_agg(DISTINCT tc.class_id)
+                            FILTER (WHERE tc.class_id IS NOT NULL AND cl.campus_id=%s), '{}') AS class_ids
+                    FROM users u JOIN roles r ON r.org_id=u.org_id AND r.user_id=u.id
+                      AND r.role='teacher'
+                    LEFT JOIN teacher_classes tc ON tc.org_id=u.org_id AND tc.user_id=u.id
+                    LEFT JOIN classes cl ON cl.org_id=tc.org_id AND cl.id=tc.class_id
+                    WHERE u.org_id=%s AND u.active=TRUE AND (
+                      EXISTS (SELECT 1 FROM teacher_campuses cp
+                        WHERE cp.org_id=u.org_id AND cp.user_id=u.id AND cp.campus_id=%s)
+                      OR EXISTS (SELECT 1 FROM teacher_classes tc2 JOIN classes c2
+                        ON c2.org_id=tc2.org_id AND c2.id=tc2.class_id
+                        WHERE tc2.org_id=u.org_id AND tc2.user_id=u.id
+                          AND c2.campus_id=%s AND c2.archived_at IS NULL))
+                    GROUP BY u.id ORDER BY u.display_name,u.id''',
+                    (campus_id, campus_id, actor['org_id'], campus_id, campus_id)).fetchall()
+                return {'items': [dict(row) for row in rows]}
             rows = db.execute('''SELECT u.id,u.display_name,u.login,cp.campus_id,
                     array_agg(tc.class_id ORDER BY tc.class_id)
                         FILTER (WHERE tc.class_id IS NOT NULL AND (%s::text IS NULL OR cl.campus_id=%s)) AS class_ids
@@ -1642,6 +1891,186 @@ class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, Ca
                  actor.get('campus_id'), actor.get('campus_id'))).fetchall()
             return {'items': [dict(row) for row in rows]}
         return self.command(token, 'user', run)
+
+    def _handover_plan(self, db, org, class_id, campus, outgoing, incoming, effective, now):
+        cls = db.execute("""SELECT name,COALESCE(v.version,0) AS version FROM classes c
+            LEFT JOIN class_versions v ON v.org_id=c.org_id AND v.class_id=c.id
+            WHERE c.org_id=%s AND c.id=%s AND c.campus_id=%s AND c.archived_at IS NULL FOR UPDATE OF c""",
+            (org,class_id,campus)).fetchone()
+        if not cls:
+            raise Problem(409,'handover_class','班级已归档或校区已变化')
+        current = db.execute("""SELECT t.user_id,u.display_name FROM teacher_classes t
+            JOIN users u ON u.org_id=t.org_id AND u.id=t.user_id
+            WHERE t.org_id=%s AND t.class_id=%s ORDER BY t.user_id""",(org,class_id)).fetchall()
+        names = {r['user_id']:r['display_name'] for r in current}
+        if outgoing not in names or incoming in names:
+            raise Problem(409,'handover_teacher','请核对当前任课，接手人不能是本班现任老师')
+        teacher = db.execute("""SELECT u.display_name FROM users u
+            JOIN roles r ON r.org_id=u.org_id AND r.user_id=u.id AND r.role='teacher'
+            JOIN teacher_campuses tc ON tc.org_id=u.org_id AND tc.user_id=u.id
+            WHERE u.org_id=%s AND u.id=%s AND tc.campus_id=%s AND u.active FOR UPDATE OF u""",
+            (org,incoming,campus)).fetchone()
+        if not teacher:
+            raise Problem(409,'handover_incoming','接手人须为本校区在用教师')
+        templates = db.execute("""SELECT id,teacher_id,co_teacher_id,weekday,start_time,end_time,
+                interval_weeks,anchor_date,effective_date,end_day_offset
+            FROM class_schedule_templates WHERE org_id=%s AND class_id=%s
+              AND (teacher_id=%s OR co_teacher_id=%s) ORDER BY id FOR UPDATE""",
+            (org,class_id,outgoing,outgoing)).fetchall()
+        rows = db.execute("""SELECT l.id,l.starts_at,l.ends_at,lt.is_co_teacher,
+                COALESCE(v.version,0) AS version,
+                (SELECT count(*) FROM lesson_students roster WHERE roster.org_id=l.org_id
+                    AND roster.lesson_id=l.id AND roster.expected) AS expected_count,
+                EXISTS(SELECT 1 FROM attendance_records a WHERE a.org_id=l.org_id AND a.lesson_id=l.id
+                    AND (a.status<>'missing' OR a.revision<>0 OR a.last_event_id IS NOT NULL)) AS processed,
+                EXISTS(SELECT 1 FROM lesson_substitutions s WHERE s.org_id=l.org_id AND s.lesson_id=l.id) AS substitute,
+                EXISTS(SELECT 1 FROM cross_campus_lesson_requests p WHERE p.org_id=l.org_id
+                    AND p.lesson_id=l.id AND p.status='pending') AS pending,
+                EXISTS(SELECT 1 FROM lesson_teacher_fee_overrides f WHERE f.org_id=l.org_id
+                    AND f.lesson_id=l.id AND f.user_id IN (%s,%s)) AS special,
+                EXISTS(SELECT 1 FROM lesson_flexible_checkins f WHERE f.org_id=l.org_id AND f.lesson_id=l.id) AS flexible,
+                EXISTS(SELECT 1 FROM lesson_teachers t WHERE t.org_id=l.org_id AND t.lesson_id=l.id
+                    AND t.user_id=%s) AS already_teaching
+            FROM lessons l JOIN lesson_teachers lt ON lt.org_id=l.org_id AND lt.lesson_id=l.id
+            LEFT JOIN lesson_versions v ON v.org_id=l.org_id AND v.lesson_id=l.id
+            WHERE l.org_id=%s AND l.class_id=%s AND lt.user_id=%s AND l.state='scheduled'
+              AND l.ends_at>%s ORDER BY l.starts_at,l.id FOR UPDATE OF l""",
+            (outgoing,incoming,incoming,org,class_id,outgoing,now)).fetchall()
+        changed, blocked = [], False
+        for row in rows:
+            if row['starts_at']<=now:
+                reason='已开始'
+            elif row['starts_at']<effective:
+                reason='生效日前'
+            elif row['processed']:
+                reason='已有考勤处理'
+            elif row['pending']:
+                reason='跨校代课待确认'
+            elif row['substitute']:
+                reason='已有代课'
+            elif row['special']:
+                reason='已有单节特殊费率'
+            elif row['already_teaching']:
+                reason='接手人已在本节任课'
+            else:
+                reason=None
+                if not row['flexible']:
+                    try:
+                        self._require_teacher_availability(db,org,[incoming],row['starts_at'],row['ends_at'],row['id'])
+                    except Problem as error:
+                        if error.code!='teacher_time_conflict':
+                            raise
+                        reason='接手人撞课'
+                        blocked=True
+                if not reason:
+                    changed.append(row['id'])
+            row['retain_reason']=reason
+        return dict(class_name=cls['name'],version=cls['version'],outgoing=names[outgoing],
+                    incoming=teacher['display_name'],templates=templates,items=rows,changed=changed,blocked=blocked)
+
+    def _apply_handover(self, db, job, plan, now):
+        org,key,old,new = job['org_id'],job['class_id'],job['outgoing_id'],job['incoming_id']
+        if plan['blocked']:
+            raise Problem(409,'handover_conflict','接手人有课次冲突，请重新预览')
+        db.execute('INSERT INTO teacher_classes(org_id,user_id,class_id) VALUES(%s,%s,%s)',(org,new,key))
+        db.execute("""UPDATE class_schedule_templates SET
+            teacher_id=CASE WHEN teacher_id=%s THEN %s ELSE teacher_id END,
+            co_teacher_id=CASE WHEN co_teacher_id=%s THEN %s ELSE co_teacher_id END
+            WHERE org_id=%s AND class_id=%s AND (teacher_id=%s OR co_teacher_id=%s)""",
+            (old,new,old,new,org,key,old,old))
+        for row in plan['items']:
+            if row['retain_reason']:
+                # The outgoing teacher keeps only this lesson, never the new class roster.
+                db.execute("""UPDATE lesson_teachers SET handover_retained=TRUE
+                    WHERE org_id=%s AND lesson_id=%s AND user_id=%s""",(org,row['id'],old))
+                continue
+            db.execute("""UPDATE lesson_teachers SET user_id=%s,teacher_name=%s,handover_retained=FALSE
+                WHERE org_id=%s AND lesson_id=%s AND user_id=%s""",(new,plan['incoming'],org,row['id'],old))
+            db.execute("""INSERT INTO lesson_versions VALUES(%s,%s,1,%s) ON CONFLICT(org_id,lesson_id)
+                DO UPDATE SET version=lesson_versions.version+1,updated_at=EXCLUDED.updated_at""",(org,row['id'],now))
+        db.execute('DELETE FROM teacher_classes WHERE org_id=%s AND user_id=%s AND class_id=%s',(org,old,key))
+        db.execute("""INSERT INTO class_versions VALUES(%s,%s,1,%s) ON CONFLICT(org_id,class_id)
+            DO UPDATE SET version=class_versions.version+1,updated_at=EXCLUDED.updated_at""",(org,key,now))
+        db.execute("UPDATE class_handovers SET status='applied' WHERE id=%s",(job['id'],))
+        self._audit(db,dict(org_id=org,id=job['created_by'],kind='user'),'class_handover_applied',key,
+                    dict(handover_id=job['id'],outgoing_id=old,incoming_id=new,changed=plan['changed'],
+                         retained={r['id']:r['retain_reason'] for r in plan['items'] if r['retain_reason']}),now)
+
+    def _apply_due_handovers(self,db,org,now):
+        # The caller holds the school schedule lock. Re-read exceptions at activation.
+        jobs=db.execute("""SELECT * FROM class_handovers WHERE org_id=%s AND status='pending'
+            AND effective_at<=%s ORDER BY effective_at,id FOR UPDATE""",(org,now)).fetchall()
+        for job in jobs:
+            try:
+                with db.transaction():
+                    plan=self._handover_plan(db,org,job['class_id'],job['campus_id'],job['outgoing_id'],
+                                             job['incoming_id'],job['effective_at'],now)
+                    self._apply_handover(db,job,plan,now)
+            except Problem as error:
+                db.execute("UPDATE class_handovers SET status='blocked',blocked_reason=%s WHERE id=%s",
+                           (error.message,job['id']))
+                self._audit(db,dict(org_id=org,id=None,kind='system'),'class_handover_blocked',job['class_id'],
+                            dict(handover_id=job['id'],code=error.code),now)
+
+    def class_handover(self,token,class_id,data,action):
+        def run(db,actor):
+            self._require_campus_operations(actor)
+            org=actor['org_id']
+            self._scope_record(db,actor,'classes',class_id)
+            if action!='preview':
+                if not data['reason'].strip():
+                    raise Problem(422,'handover_reason','请填写交接或撤销原因')
+                ref=data['command_ref']
+                self._lock_command(db,actor,ref)
+                digest=canonical_digest('handover_'+action,dict(data,class_id=class_id))
+                prior=self._prior(db,actor,ref,digest)
+                if prior:
+                    return prior
+            self._lock_lesson_schedule(db,org)
+            now=self.clock()
+            cls=db.execute('SELECT campus_id FROM classes WHERE org_id=%s AND id=%s FOR UPDATE',
+                           (org,class_id)).fetchone()
+            if not cls or not cls['campus_id']:
+                raise Problem(409,'handover_campus','请先核对班级校区')
+            campus=cls['campus_id']
+            self._require_campus_match(actor,campus)
+            job=db.execute("""SELECT * FROM class_handovers WHERE org_id=%s AND class_id=%s
+                AND status IN ('pending','blocked') FOR UPDATE""",(org,class_id)).fetchone()
+            if action=='cancel':
+                if not job or job['id']!=data['handover_id']:
+                    raise Problem(409,'handover_changed','交接状态已变化，请刷新列表')
+                db.execute("UPDATE class_handovers SET status='cancelled' WHERE id=%s",(job['id'],))
+                result=dict(duplicate=False,status='cancelled',handover_id=job['id'])
+            else:
+                if job:
+                    raise Problem(409,'handover_pending','本班已有交接计划，请刷新后核对')
+                try:
+                    day=date.fromisoformat(data['effective_date'])
+                    if day.isoformat()!=data['effective_date'] or day<datetime.fromtimestamp(now,CHINA_TZ).date():
+                        raise ValueError()
+                except (ValueError,TypeError):
+                    raise Problem(422,'handover_date','生效日期须为今天或以后') from None
+                effective=int(datetime.combine(day,datetime.min.time(),CHINA_TZ).timestamp())
+                old,new=data['outgoing_id'],data['incoming_id']
+                plan=self._handover_plan(db,org,class_id,campus,old,new,effective,now)
+                if plan['version']!=data['expected_version']:
+                    raise Problem(409,'class_changed','班级已更新，请刷新列表')
+                key=canonical_digest('handover_preview',[org,campus,class_id,old,new,effective,plan])
+                if action=='preview':
+                    return dict(plan,preview_key=key)
+                if key!=data['preview_key'] or plan['blocked']:
+                    raise Problem(409,'handover_changed','课表或例外课次已变化，请重新预览并核对冲突')
+                job=db.execute("""INSERT INTO class_handovers(id,org_id,campus_id,class_id,outgoing_id,incoming_id,
+                    effective_at,created_by,created_at,reason,status) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'pending')
+                    RETURNING *""",(uid(),org,campus,class_id,old,new,effective,actor['id'],now,data['reason'])).fetchone()
+                if effective<=now:
+                    self._apply_handover(db,job,plan,now)
+                result=dict(duplicate=False,status='applied' if effective<=now else 'pending',handover_id=job['id'],
+                            effective_at=effective,changed=plan['changed'])
+            self._audit(db,actor,'class_handover_'+action,class_id,dict(result,reason=data['reason']),now)
+            self._save_command(db,actor,ref,digest,result,now)
+            return result
+        return self.command(token,'user',run)
 
     def admin_set_class_teacher(self, token, class_id, data):
         reference = data['command_ref']
@@ -1671,6 +2100,9 @@ class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, Ca
             prior = self._prior(db, actor, reference, digest)
             if prior:
                 return prior
+            if db.execute("""SELECT 1 FROM class_handovers WHERE org_id=%s AND class_id=%s
+                    AND status IN ('pending','blocked')""",(actor['org_id'],class_id)).fetchone():
+                raise Problem(409,'handover_pending','请先核对或撤销本班的交接计划')
             scheduled = db.execute('''SELECT u.display_name
                 FROM class_schedule_templates st
                 JOIN users u ON u.org_id=st.org_id AND u.id IN (st.teacher_id,st.co_teacher_id)
@@ -1694,15 +2126,32 @@ class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, Ca
             future = db.execute('''SELECT id,schedule_id,starts_at,ends_at FROM lessons WHERE org_id=%s AND class_id=%s
                 AND state='scheduled' AND starts_at>%s ORDER BY starts_at,id FOR UPDATE''',
                 (actor['org_id'], class_id, now)).fetchall()
-            updated, retained = [], []
+            updated, retained, exceptions = [], [], []
             teacher_by_id = {row['id']: row for row in teachers}
             for lesson in future:
+                if db.execute("""SELECT 1 FROM lesson_teachers WHERE org_id=%s AND lesson_id=%s
+                        AND handover_retained""", (actor['org_id'],lesson['id'])).fetchone():
+                    exceptions.append(lesson['id'])
+                    continue
                 processed = db.execute('''SELECT 1 FROM attendance_records
                     WHERE org_id=%s AND lesson_id=%s AND
                       (status<>'missing' OR revision<>0 OR last_event_id IS NOT NULL) LIMIT 1''',
                     (actor['org_id'], lesson['id'])).fetchone()
                 if processed:
                     retained.append(lesson['id'])
+                    continue
+                # Keep both original slots intact for single-lesson exceptions and pending approvals.
+                if db.execute('''SELECT 1 FROM lesson_substitutions WHERE org_id=%s AND lesson_id=%s
+                        UNION ALL SELECT 1 FROM cross_campus_lesson_requests
+                        WHERE org_id=%s AND lesson_id=%s AND status='pending' ''',
+                        (actor['org_id'], lesson['id'], actor['org_id'], lesson['id'])).fetchone():
+                    if db.execute('''SELECT 1 FROM lesson_teachers
+                            WHERE org_id=%s AND lesson_id=%s AND NOT (user_id=ANY(%s))''',
+                            (actor['org_id'], lesson['id'], teacher_ids)).fetchone():
+                        day = datetime.fromtimestamp(lesson['starts_at'], CHINA_TZ).strftime('%m月%d日 %H:%M')
+                        raise Problem(409, 'handover_substitute_conflict',
+                                      day+' 有代课安排或待确认申请，请保留原教师或先处理这节代课')
+                    exceptions.append(lesson['id'])
                     continue
                 assigned, co_teacher = None, None
                 if lesson['schedule_id']:
@@ -1716,12 +2165,20 @@ class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, Ca
                     assigned = teachers[0]
                     if class_row['joint_teaching']:
                         co_teacher = teachers[1]
-                if assigned and not db.execute('SELECT 1 FROM lesson_substitutions WHERE org_id=%s AND lesson_id=%s',
-                                              (actor['org_id'], lesson['id'])).fetchone():
+                if assigned:
                     assigned_ids = [assigned['id'], co_teacher['id']] if co_teacher else [assigned['id']]
                     self._require_teacher_availability(db, actor['org_id'], assigned_ids,
                                                        lesson['starts_at'], lesson['ends_at'], lesson['id'],
                                                        substitutes_only=not co_teacher)
+                previous_slots = db.execute('''SELECT user_id FROM lesson_teachers
+                    WHERE org_id=%s AND lesson_id=%s ORDER BY is_co_teacher,user_id''',
+                    (actor['org_id'], lesson['id'])).fetchall()
+                new_slots = [teacher['id'] for teacher in (assigned, co_teacher) if teacher]
+                if [r['user_id'] for r in previous_slots] != new_slots:
+                    db.execute('''INSERT INTO lesson_versions VALUES(%s,%s,1,%s)
+                        ON CONFLICT(org_id,lesson_id) DO UPDATE
+                        SET version=lesson_versions.version+1,updated_at=EXCLUDED.updated_at''',
+                        (actor['org_id'], lesson['id'], now))
                 db.execute('DELETE FROM lesson_teachers WHERE org_id=%s AND lesson_id=%s',
                            (actor['org_id'], lesson['id']))
                 self._insert_lesson_teachers(db, actor['org_id'], lesson['id'], assigned, co_teacher)
@@ -1745,6 +2202,7 @@ class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, Ca
                         'previous_version': current_version, 'version': version,
                         'future_lessons_updated': len(updated), 'updated_future_lesson_ids': updated,
                         'processed_future_lessons_retained': len(retained),
+                        'retained_substitution_lesson_ids': exceptions,
                         'retained_processed_lesson_ids': retained,
                         'balance_changed': False, 'history_changed': False, 'audited': True}
             self._audit(db, actor, 'admin_class_teacher_changed', class_id,
@@ -2010,6 +2468,11 @@ class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, Ca
                      WHERE lt.org_id=l.org_id AND lt.lesson_id=l.id) AS teacher_names,
                     ARRAY(SELECT lt.user_id FROM lesson_teachers lt
                           WHERE lt.org_id=l.org_id AND lt.lesson_id=l.id) AS original_teacher_ids,
+                    (SELECT json_agg(json_build_object('id',lt.user_id,'name',lt.teacher_name,
+                             'co',lt.is_co_teacher) ORDER BY lt.is_co_teacher,lt.user_id)
+                     FROM lesson_teachers lt WHERE lt.org_id=l.org_id AND lt.lesson_id=l.id) AS original_teachers,
+                    (SELECT s.replaced_teacher_id FROM lesson_substitutions s
+                     WHERE s.org_id=l.org_id AND s.lesson_id=l.id) AS replaced_teacher_id,
                     (SELECT lt.teacher_name FROM lesson_teachers lt
                      WHERE lt.org_id=l.org_id AND lt.lesson_id=l.id AND lt.is_co_teacher
                      LIMIT 1) AS co_teacher_name,
@@ -2018,6 +2481,12 @@ class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, Ca
                      ORDER BY lt.user_id LIMIT 1) AS primary_teacher_name,
                     (SELECT s.user_id FROM lesson_substitutions s
                      WHERE s.org_id=l.org_id AND s.lesson_id=l.id) AS substitute_id,
+                    (SELECT u.display_name FROM lesson_substitutions s JOIN users u
+                     ON u.org_id=s.org_id AND u.id=s.user_id
+                     WHERE s.org_id=l.org_id AND s.lesson_id=l.id) AS substitute_name,
+                    (SELECT f.rate_cents FROM lesson_substitutions s JOIN lesson_teacher_fee_overrides f
+                     ON f.org_id=s.org_id AND f.lesson_id=s.lesson_id AND f.user_id=s.user_id
+                     WHERE s.org_id=l.org_id AND s.lesson_id=l.id) AS substitute_rate_cents,
                     count(ls.student_id) FILTER (WHERE ls.expected) AS expected_count,
                     count(ls.student_id) FILTER (WHERE ar.status='arrived') AS arrived_count,
                     count(ls.student_id) FILTER (WHERE ls.expected AND ar.status='leave') AS leave_count,
@@ -2059,7 +2528,7 @@ class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, Ca
                 raise Problem(404, 'lesson_missing', '未找到该课次')
             students = db.execute('''SELECT ls.student_id,s.name,s.external_ref,ls.expected,ls.charge_units,
                     ar.status,ar.revision AS attendance_revision,sb.units AS balance_units,
-                    sb.revision AS balance_revision,s.active AND fp.avatar_ciphertext IS NOT NULL AS face_avatar
+                    sb.revision AS balance_revision,s.active AND fp.avatar_consent_ref IS NOT NULL AND fp.avatar_ciphertext IS NOT NULL AS face_avatar
                 FROM lesson_students ls JOIN students s ON s.org_id=ls.org_id AND s.id=ls.student_id
                 JOIN attendance_records ar ON ar.org_id=ls.org_id AND ar.lesson_id=ls.lesson_id
                     AND ar.student_id=ls.student_id
@@ -2069,6 +2538,9 @@ class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, Ca
                 (actor['org_id'], lesson_id)).fetchall()
             if actor.get('campus_id'):
                 students = [dict(row, balance_units=None, balance_revision=None) for row in students]
+            if 'owner' in actor['roles']:
+                for row in students:
+                    row['face_avatar'] = False
             return {'lesson': dict(lesson), 'students': [dict(row) for row in students],
                     'server_time': self.clock()}
         return self.command(token, 'user', run)
@@ -2131,17 +2603,19 @@ class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, Ca
         now = self.clock()
         today = datetime.fromtimestamp(now, CHINA_TZ).date()
         with self.connect() as db:
-            orgs = db.execute('''SELECT DISTINCT org_id FROM class_schedule_templates
-                WHERE automatic_charge_units IS NOT NULL ORDER BY org_id''').fetchall()
+            orgs = db.execute('''SELECT org_id FROM class_schedule_templates WHERE automatic_charge_units IS NOT NULL
+                UNION SELECT org_id FROM class_handovers WHERE status='pending' AND effective_at<=%s
+                ORDER BY org_id''',(now,)).fetchall()
             for org in orgs:
                 with db.transaction():
                     self._lock_lesson_schedule(db, org['org_id'])
+                    self._apply_due_handovers(db,org['org_id'],now)
                     self._materialize_regular_lessons(db, org['org_id'], today,
                                                       today + timedelta(days=REGULAR_SCHEDULE_DAYS - 1), now)
                 db.commit()
 
     def _materialize_regular_lessons(self, db, org_id, first, last, now, *,
-                                     class_id=None, campus_id=None, teacher_id=None, strict_teacher_conflicts=False):
+                                     class_id=None, campus_id=None, teacher_id=None, strict_teacher_conflicts=False, projected=None):
         templates = db.execute('''SELECT st.*,c.campus_id,u.display_name,partner.display_name AS co_teacher_name,
                 CASE WHEN ac.class_id IS NOT NULL THEN 0 ELSE st.automatic_charge_units END AS charge_units
             FROM class_schedule_templates st
@@ -2184,6 +2658,9 @@ class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, Ca
                     (id=%s OR (class_id=%s AND starts_at=%s)) LIMIT 1''',
                               (org_id, lesson_id, template['class_id'], starts)).fetchone():
                     continue
+                if projected is not None:
+                    projected.add((starts,ends,tuple(teacher_ids)))
+                    continue
                 try:
                     self._require_teacher_availability(db, org_id, teacher_ids, starts, ends,
                                                        substitutes_only=not (strict_teacher_conflicts or co_teacher))
@@ -2209,6 +2686,7 @@ class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, Ca
         if selected < datetime.fromtimestamp(now, CHINA_TZ).date():
             return
         self._lock_lesson_schedule(db, actor['org_id'])
+        self._apply_due_handovers(db,actor['org_id'],now)
         self._materialize_regular_lessons(db, actor['org_id'], selected, selected, now,
                                           campus_id=actor.get('campus_id'), teacher_id=teacher_id)
 
@@ -2217,8 +2695,9 @@ class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, Ca
                                  starts_at, ends_at, charge_units, now, *, co_teacher=None):
         students = db.execute('''SELECT s.id FROM student_class_enrollments e
             JOIN students s ON s.org_id=e.org_id AND s.id=e.student_id
-            WHERE e.org_id=%s AND e.class_id=%s AND e.left_at IS NULL AND s.active=TRUE ORDER BY s.id''',
-            (org_id, class_row['id'])).fetchall()
+            WHERE e.org_id=%s AND e.class_id=%s AND e.left_at IS NULL AND s.active=TRUE
+              AND (e.roster_from IS NULL OR e.roster_from<=%s) ORDER BY s.id''',
+            (org_id, class_row['id'], starts_at)).fetchall()
         db.execute('''INSERT INTO lessons(id,org_id,class_id,schedule_id,starts_at,ends_at,state,created_at,campus_id)
             VALUES(%s,%s,%s,%s,%s,%s,'scheduled',%s,%s)''',
             (lesson_id, org_id, class_row['id'], schedule_id, starts_at,
@@ -2369,12 +2848,73 @@ class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, Ca
             (org_id, teacher_ids, lesson_id, ends_at, starts_at, substitutes_only)).fetchone():
             raise Problem(409, 'teacher_time_conflict', '教师在此时段已有其他课堂')
 
+    @staticmethod
+    def _replacement_slot(db, org_id, lesson_id, requested, *, legacy=False):
+        rows = db.execute('''SELECT user_id,is_co_teacher FROM lesson_teachers
+            WHERE org_id=%s AND lesson_id=%s ORDER BY is_co_teacher,user_id''',
+            (org_id,lesson_id)).fetchall()
+        if requested is not None and not any(row['user_id']==requested for row in rows):
+            raise Problem(409, 'replacement_changed', '原任课教师已变化，请刷新课表后重新选择')
+        if requested is None and len(rows) > 1 and not legacy:
+            raise Problem(409, 'replacement_required', '共同授课时请选择本次被替换的教师')
+        # Existing substitutions and pending requests created before the upgrade target the primary.
+        return requested or next((r['user_id'] for r in rows if not r['is_co_teacher']), None)
+
+    def set_substitute_fee(self, token, lesson_id, data):
+        ref = data['command_ref']
+        digest = canonical_digest('set_substitute_fee', dict(data, lesson_id=lesson_id))
+        def run(db, actor):
+            if not self._owner_manages_org(actor):
+                raise Problem(403, 'owner_required', '仅老板可确认本节代课费')
+            org = actor['org_id']
+            self._lock_command(db, actor, ref)
+            prior = self._prior(db, actor, ref, digest)
+            if prior:
+                return prior
+            self._lock_lesson_schedule(db, org)
+            lesson = db.execute("""SELECT l.id,l.starts_at,l.state,COALESCE(v.version,0) AS version,s.user_id
+                FROM lessons l JOIN lesson_substitutions s ON s.org_id=l.org_id AND s.lesson_id=l.id
+                LEFT JOIN lesson_versions v ON v.org_id=l.org_id AND v.lesson_id=l.id
+                WHERE l.org_id=%s AND l.id=%s FOR UPDATE OF l""", (org,lesson_id)).fetchone()
+            if not lesson or lesson['user_id'] != data['teacher_id'] or lesson['version'] != data['expected_version']:
+                raise Problem(409, 'lesson_changed', '代课安排已变化，请刷新后重试')
+            now = self.clock()
+            self._require_pristine_future_lesson(db, actor, lesson, now)
+            self._lock_workbench_payroll(db, org, datetime.fromtimestamp(lesson['starts_at'], CHINA_TZ).strftime('%Y-%m'))
+            rate, reason = data['rate_cents'], data['reason'].strip()
+            if not reason or (rate is not None and (type(rate) is not int or not 0 <= rate <= 100000000)):
+                raise Problem(422, 'invalid_substitute_fee', '请核对费率和调整原因')
+            key = (org, lesson_id, lesson['user_id'])
+            previous = db.execute("""SELECT rate_cents FROM lesson_teacher_fee_overrides
+                WHERE org_id=%s AND lesson_id=%s AND user_id=%s FOR UPDATE""", key).fetchone()
+            old_rate = previous['rate_cents'] if previous else None
+            if rate == old_rate:
+                raise Problem(409, 'fee_unchanged', '本节代课费率没有变化')
+            if rate is None:
+                db.execute("""DELETE FROM lesson_teacher_fee_overrides
+                    WHERE org_id=%s AND lesson_id=%s AND user_id=%s""", key)
+            else:
+                db.execute("""INSERT INTO lesson_teacher_fee_overrides
+                    (org_id,lesson_id,user_id,rate_cents,reason,set_by,updated_at) VALUES(%s,%s,%s,%s,%s,%s,%s)
+                    ON CONFLICT(org_id,lesson_id,user_id) DO UPDATE SET rate_cents=EXCLUDED.rate_cents,
+                    reason=EXCLUDED.reason,set_by=EXCLUDED.set_by,updated_at=EXCLUDED.updated_at""",
+                    (*key,rate,reason,actor['id'],now))
+            version = db.execute("""INSERT INTO lesson_versions VALUES(%s,%s,1,%s)
+                ON CONFLICT(org_id,lesson_id) DO UPDATE SET version=lesson_versions.version+1,
+                updated_at=EXCLUDED.updated_at RETURNING version""",(org,lesson_id,now)).fetchone()['version']
+            result = dict(lesson_id=lesson_id,teacher_id=lesson['user_id'],rate_cents=rate,version=version,duplicate=False)
+            self._audit(db,actor,'set_substitute_fee',lesson_id,dict(result,previous_rate_cents=old_rate,reason=reason),now)
+            self._save_command(db,actor,ref,digest,result,now)
+            return result
+        return self.command(token,'user',run)
+
     def admin_substitute_lesson(self, token, lesson_id, data):
         return self.command(token, 'user', lambda db, actor: self._substitute_lesson(db, actor, lesson_id, data))
 
     def _substitute_lesson(self, db, actor, lesson_id, data, *, approved_cross_campus=False):
         reference = data['command_ref']
-        digest = canonical_digest('admin_substitute_lesson', dict(data, lesson_id=lesson_id))
+        digest = canonical_digest('admin_substitute_lesson', dict({k:v for k,v in data.items()
+            if k!='replaced_teacher_id' or v is not None}, lesson_id=lesson_id))
         self._require_campus_operations(actor)
         if not approved_cross_campus:
             self._scope_record(db, actor, 'lessons', lesson_id)
@@ -2393,7 +2933,8 @@ class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, Ca
             raise Problem(409, 'lesson_not_editable', '只能为尚未开始的有效课次安排代课')
         if lesson['version'] != data['expected_version']:
             raise Problem(409, 'lesson_changed', '课次已更新，请刷新后重试')
-        current = db.execute('SELECT user_id FROM lesson_substitutions WHERE org_id=%s AND lesson_id=%s',
+        self._require_pristine_future_lesson(db, actor, dict(lesson,id=lesson_id), now)
+        current = db.execute('SELECT user_id,replaced_teacher_id FROM lesson_substitutions WHERE org_id=%s AND lesson_id=%s',
                              (org_id, lesson_id)).fetchone()
         teacher_id = data['teacher_id']
         if not approved_cross_campus:
@@ -2404,8 +2945,19 @@ class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, Ca
                 if teacher_campus and teacher_campus['campus_id'] != lesson['campus_id']:
                     raise Problem(409, 'cross_campus_confirmation_required', '请提交跨校区代课申请')
         previous_id = current['user_id'] if current else None
-        if teacher_id == previous_id:
+        previous_slot = self._replacement_slot(db, org_id, lesson_id, current['replaced_teacher_id'],
+                                               legacy=True) if current else None
+        slot = self._replacement_slot(db, org_id, lesson_id, data.get('replaced_teacher_id'),
+                                      legacy=approved_cross_campus) if teacher_id else None
+        if teacher_id == previous_id and slot == previous_slot:
             raise Problem(409, 'substitute_unchanged', '代课安排没有变化')
+        if db.execute("""SELECT 1 FROM lesson_teacher_fee_overrides
+                WHERE org_id=%s AND lesson_id=%s AND user_id IN (%s,%s)""",
+                (org_id,lesson_id,previous_id,teacher_id)).fetchone():
+            raise Problem(409,'substitute_fee_locked','请老板先恢复本节默认费率，再调整代课')
+        if previous_slot and previous_slot != slot:
+            self._require_teacher_availability(db, org_id, [previous_slot], lesson['starts_at'],
+                                               lesson['ends_at'], lesson_id)
         if teacher_id is not None:
             teacher = db.execute('''SELECT u.id FROM users u JOIN roles r
                 ON r.org_id=u.org_id AND r.user_id=u.id
@@ -2418,9 +2970,10 @@ class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, Ca
                 raise Problem(409, 'original_teacher', '请选择其他教师，或恢复原任课安排')
             self._require_teacher_availability(db, org_id, [teacher_id],
                                                lesson['starts_at'], lesson['ends_at'], lesson_id)
-            db.execute('''INSERT INTO lesson_substitutions VALUES(%s,%s,%s)
-                ON CONFLICT(org_id,lesson_id) DO UPDATE SET user_id=EXCLUDED.user_id''',
-                (org_id, lesson_id, teacher_id))
+            db.execute('''INSERT INTO lesson_substitutions(org_id,lesson_id,user_id,replaced_teacher_id)
+                VALUES(%s,%s,%s,%s) ON CONFLICT(org_id,lesson_id) DO UPDATE
+                SET user_id=EXCLUDED.user_id,replaced_teacher_id=EXCLUDED.replaced_teacher_id''',
+                (org_id, lesson_id, teacher_id, slot))
         else:
             original = db.execute('SELECT user_id FROM lesson_teachers WHERE org_id=%s AND lesson_id=%s',
                                   (org_id, lesson_id)).fetchall()
@@ -2432,9 +2985,10 @@ class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, Ca
         db.execute('''INSERT INTO lesson_versions VALUES(%s,%s,%s,%s)
             ON CONFLICT(org_id,lesson_id) DO UPDATE SET version=EXCLUDED.version,updated_at=EXCLUDED.updated_at''',
             (org_id, lesson_id, version, now))
-        result = {'lesson_id': lesson_id, 'substitute_id': teacher_id, 'version': version, 'duplicate': False}
+        result = {'lesson_id': lesson_id, 'substitute_id': teacher_id, 'replaced_teacher_id': slot, 'version': version, 'duplicate': False}
         self._audit(db, actor, 'lesson_substitution_changed', lesson_id,
-                    {'previous_teacher_id': previous_id, 'teacher_id': teacher_id, 'reason': data['reason']}, now)
+                    {'previous_teacher_id': previous_id, 'teacher_id': teacher_id, 'previous_replaced_teacher_id':previous_slot,
+                     'replaced_teacher_id':slot, 'reason': data['reason']}, now)
         self._save_command(db, actor, reference, digest, result, now)
         return result
 
@@ -2487,6 +3041,12 @@ class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, Ca
                 AND starts_at=%s AND state='scheduled' AND id<>%s''',
                 (actor['org_id'], lesson['class_id'], data['starts_at'], lesson_id)).fetchone():
                 raise Problem(409, 'lesson_time_conflict', '该班级在新时间已有有效课次')
+            if db.execute('''SELECT 1 FROM student_class_enrollments e
+                    WHERE e.org_id=%s AND e.class_id=%s AND e.left_at IS NULL
+                      AND e.roster_from>%s AND e.roster_from<=%s''',
+                    (actor['org_id'], lesson['class_id'], min(data['starts_at'],lesson['starts_at']),
+                     max(data['starts_at'],lesson['starts_at']))).fetchone():
+                raise Problem(409, 'restore_date_conflict', '新时间跨过学生复课日期，请核对名单后另选时间')
             db.execute('UPDATE lessons SET starts_at=%s,ends_at=%s WHERE org_id=%s AND id=%s',
                        (data['starts_at'], data['ends_at'], actor['org_id'], lesson_id))
             version = lesson['version'] + 1
@@ -3006,7 +3566,9 @@ class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, Ca
                     AND ar.lesson_id=ls.lesson_id AND ar.student_id=ls.student_id
                 WHERE lt.org_id=%s AND lt.user_id=%s AND c.archived_at IS NULL AND l.starts_at<%s
                   AND (l.starts_at>=%s OR (f.lesson_id IS NOT NULL AND l.ends_at>%s))
-                  AND (lt.is_substitute OR tc.class_id IS NOT NULL)
+                  AND (lt.is_substitute OR tc.class_id IS NOT NULL OR EXISTS (SELECT 1 FROM lesson_teachers retained
+                      WHERE retained.org_id=lt.org_id AND retained.lesson_id=lt.lesson_id
+                        AND retained.user_id=lt.user_id AND retained.handover_retained))
                 GROUP BY l.id,c.id,co.id,lt.is_substitute,f.lesson_id ORDER BY l.starts_at,l.id''',
                 (actor['org_id'], actor['id'], start + 86400, start, start)).fetchall()
             return {'date': selected.isoformat(), 'items': [dict(row) for row in rows]}
@@ -3069,7 +3631,7 @@ class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, Ca
             WHERE u.org_id=%s AND (%s::text IS NULL OR u.id=%s)
             ORDER BY u.display_name,u.id''', (org_id, teacher_filter, teacher_filter)).fetchall()
         results = {row['id']: dict(row, total_cents=0, unrated_lessons=0, lessons=[]) for row in teachers}
-        rows = db.execute('''SELECT lt.user_id,l.id,l.starts_at,l.ends_at,c.name AS class_name,cp.name AS lesson_campus_name,
+        rows = db.execute('''SELECT lt.user_id,l.id,l.campus_id,l.starts_at,l.ends_at,c.name AS class_name,cp.name AS lesson_campus_name,
                 f.lesson_id IS NOT NULL AS flexible_checkin,
                 COALESCE(override_rate.rate_cents,ac.teacher_rate_cents,(SELECT rate_cents FROM course_teaching_fee_rates f WHERE f.org_id=l.org_id
                  AND f.course_id=COALESCE(fc.course_id,c.course_id) AND f.effective_at<=l.starts_at
@@ -3162,7 +3724,9 @@ class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, Ca
                 LEFT JOIN attendance_records ar ON ar.org_id=ls.org_id
                     AND ar.lesson_id=ls.lesson_id AND ar.student_id=ls.student_id
                 WHERE lt.org_id=%s AND lt.user_id=%s AND c.archived_at IS NULL AND l.starts_at>=%s AND l.starts_at<%s
-                  AND (lt.is_substitute OR tc.class_id IS NOT NULL)
+                  AND (lt.is_substitute OR tc.class_id IS NOT NULL OR EXISTS (SELECT 1 FROM lesson_teachers retained
+                      WHERE retained.org_id=lt.org_id AND retained.lesson_id=lt.lesson_id
+                        AND retained.user_id=lt.user_id AND retained.handover_retained))
                 GROUP BY c.id,co.id ORDER BY c.name,c.id''',
                 (now, now, now, now, now, now, actor['org_id'], actor['id'], start, start + 7 * 86400)).fetchall()
             return self._weekly_result(monday, now, rows)
@@ -3195,12 +3759,103 @@ class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, Ca
             return self._admin_weekly_report_data(db, actor['org_id'], monday, start, self.clock(), actor.get('campus_id'))
         return self.command(token, 'user', run)
 
-    def _monthly_report_data(self, db, org_id, selected, start, end, now, campus_id=None):
+    @staticmethod
+    def _monthly_detail_rows(db, live, history, kind, *, limit, page=0, query='', order='', missing=False):
+        # Snapshots and live pages share the same sources, filters and business dates.
+        if kind == 'enrollment':
+            source = '''
+            SELECT e.id,e.student_id,s.name AS student_name,e.class_id,
+                c.name AS class_name,e.occurred_at,e.source_ref,u.display_name AS actor_name,
+                recommend.display_name AS recommended_teacher_name,trial.display_name AS trial_teacher_name,
+                FALSE AS historical,FALSE AS month_only,NULL::text AS occurred_on,ep.amount_cents,
+                ob.units AS opening_units,e.gifted_units,ep.paid_on::text AS paid_on
+            FROM enrollment_records e LEFT JOIN enrollment_payments ep ON ep.enrollment_id=e.id
+            JOIN students s ON s.org_id=e.org_id AND s.id=e.student_id
+            JOIN classes c ON c.org_id=e.org_id AND c.id=e.class_id
+            JOIN users u ON u.org_id=e.org_id AND u.id=e.actor_id
+            LEFT JOIN opening_balances ob ON ob.org_id=e.org_id AND ob.student_id=e.student_id AND ob.review_ref=e.source_ref
+            LEFT JOIN users recommend ON recommend.org_id=e.org_id AND recommend.id=e.recommended_teacher_id
+            LEFT JOIN users trial ON trial.org_id=e.org_id AND trial.id=e.trial_teacher_id
+            WHERE e.org_id=%s AND e.occurred_at>=%s AND e.occurred_at<%s
+              AND (%s::text IS NULL OR c.campus_id=%s)
+            UNION ALL
+            SELECT h.id,h.student_id,h.student_name,NULL,h.course_name,
+                extract(epoch FROM h.occurred_on::timestamp AT TIME ZONE INTERVAL '+08:00')::bigint,
+                NULL,NULL,h.recommended_teacher,h.trial_teacher,TRUE,h.month_only,h.occurred_on::text,h.amount_cents,NULL,NULL,NULL
+            FROM workbench_historical_registrations h
+            WHERE h.org_id=%s AND h.occurred_on>=%s AND h.occurred_on<%s AND h.kind='enrollment'
+              AND (%s::text IS NULL OR h.campus_id=%s)
+        '''
+            fields = 'student_name,class_name,recommended_teacher_name,trial_teacher_name,actor_name,source_ref'
+        elif kind == 'renewal':
+            source = f'''
+            SELECT r.id,r.student_id,s.name AS student_name,
+                r.course_id,co.name AS course_name,r.units_added,r.amount_cents,r.unit_price_cents,
+                {RENEWAL_REPORT_TIME} AS occurred_at,r.source_ref,r.reason,u.display_name AS actor_name,followup.display_name AS followup_teacher_name,
+                FALSE AS historical,FALSE AS month_only,NULL::text AS occurred_on,{RENEWAL_DETAIL_GIFTS} AS gifted_units,r.paid_on::text AS paid_on
+            FROM {RENEWAL_DETAIL_SOURCE}
+            JOIN students s ON s.org_id=r.org_id AND s.id=r.student_id
+            JOIN courses co ON co.org_id=r.org_id AND co.id=r.course_id
+            JOIN users u ON u.org_id=r.org_id AND u.id=r.actor_id
+            LEFT JOIN users followup ON followup.org_id=r.org_id AND followup.id=r.followup_teacher_id
+            WHERE r.org_id=%s AND {RENEWAL_REPORT_TIME}>=%s AND {RENEWAL_REPORT_TIME}<%s
+              AND (%s::text IS NULL OR r.campus_id=%s)
+            UNION ALL
+            SELECT h.id,h.student_id,h.student_name,NULL,h.course_name,NULL,h.amount_cents,NULL,
+                extract(epoch FROM h.occurred_on::timestamp AT TIME ZONE INTERVAL '+08:00')::bigint,
+                NULL,NULL,NULL,h.followup_teacher,TRUE,h.month_only,h.occurred_on::text,NULL,NULL
+            FROM workbench_historical_registrations h
+            WHERE h.org_id=%s AND h.occurred_on>=%s AND h.occurred_on<%s AND h.kind='renewal'
+              AND (%s::text IS NULL OR h.campus_id=%s)
+        '''
+            fields = 'student_name,course_name,followup_teacher_name,actor_name,source_ref'
+        else:
+            raise Problem(422, 'invalid_detail_kind', '请选择招新或续费明细')
+        ordering = {'': '', 'date': 'month_only,occurred_at DESC,', 'name': 'student_name,',
+                    'amount': 'amount_cents DESC NULLS LAST,'}
+        if order not in ordering or (missing and kind != 'enrollment'):
+            raise Problem(422, 'invalid_detail_filter', '请核对明细筛选条件')
+        conditions, params = [], [*live, *history]
+        if missing:
+            conditions.append('amount_cents IS NULL')
+        if query.strip():
+            conditions.append(f"strpos(lower(concat_ws(chr(31),{fields})),lower(%s))>0")
+            params.append(query.strip())
+        where = ' WHERE ' + ' AND '.join(conditions) if conditions else ''
+        # A page request includes the matched count. The initial report already has full totals.
+        count = ',count(*) OVER () AS matched' if page else ''
+        return db.execute(f'''SELECT records.*{count} FROM ({source}) records{where}
+            ORDER BY {ordering[order]}occurred_at,id,historical LIMIT %s OFFSET %s''',
+            (*params, limit, max(0, page-1)*limit)).fetchall()
+
+    def admin_monthly_details(self, token, month, kind, page=1, query='', order='', missing=False):
+        def run(db, actor):
+            self._require_campus_operations(actor, read_only=True)
+            selected, start, end = self._monthly_period(month)
+            after = (selected.replace(day=28) + timedelta(days=4)).replace(day=1)
+            org, campus = actor['org_id'], actor.get('campus_id')
+            live = (org, start, end, campus, campus)
+            history = (org, selected, after, campus, campus)
+            def read(number):
+                return self._monthly_detail_rows(db, live, history, kind, limit=20, page=number,
+                                                 query=query, order=order, missing=missing)
+            number = page
+            rows = read(number)
+            if not rows and number > 1:
+                # Someone may have completed the last pending receipt while the page was open.
+                number, rows = 1, read(1)
+            total = rows[0]['matched'] if rows else 0
+            for row in rows:
+                del row['matched']
+            return dict(month=month, kind=kind, page=number, total=total, items=rows)
+        return self.command(token, 'user', run)
+
+    def _monthly_report_data(self, db, org_id, selected, start, end, now, campus_id=None, *, detail_limit=1000):
         next_month = (selected.replace(day=28) + timedelta(days=4)).replace(day=1)
         live = (org_id, start, end, campus_id, campus_id)
         history = (org_id, selected, next_month, campus_id, campus_id)
         enrolled = db.execute('''WITH registrations AS (
-            SELECT NULL::integer AS amount_cents FROM enrollment_records e
+            SELECT ep.amount_cents FROM enrollment_records e LEFT JOIN enrollment_payments ep ON ep.enrollment_id=e.id
             JOIN classes c ON c.org_id=e.org_id AND c.id=e.class_id
             WHERE e.org_id=%s AND e.occurred_at>=%s AND e.occurred_at<%s
               AND (%s::text IS NULL OR c.campus_id=%s)
@@ -3225,67 +3880,75 @@ class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, Ca
                coalesce(sum(units_added),0) AS renewal_units,coalesce(sum(amount_cents),0) AS renewal_amount_cents,
                count(*) FILTER(WHERE units_added IS NULL) AS unrecorded_renewal_units
         FROM payments''', (*live, *history)).fetchone()
-        enrollments = db.execute('''SELECT * FROM (
-            SELECT e.id,e.student_id,s.name AS student_name,e.class_id,
-                c.name AS class_name,e.occurred_at,e.source_ref,u.display_name AS actor_name,
-                recommend.display_name AS recommended_teacher_name,trial.display_name AS trial_teacher_name,
-                FALSE AS historical,FALSE AS month_only,NULL::text AS occurred_on,NULL::integer AS amount_cents,
-                ob.units AS opening_units,e.gifted_units
-            FROM enrollment_records e
-            JOIN students s ON s.org_id=e.org_id AND s.id=e.student_id
-            JOIN classes c ON c.org_id=e.org_id AND c.id=e.class_id
-            JOIN users u ON u.org_id=e.org_id AND u.id=e.actor_id
-            LEFT JOIN opening_balances ob ON ob.org_id=e.org_id AND ob.student_id=e.student_id AND ob.review_ref=e.source_ref
-            LEFT JOIN users recommend ON recommend.org_id=e.org_id AND recommend.id=e.recommended_teacher_id
-            LEFT JOIN users trial ON trial.org_id=e.org_id AND trial.id=e.trial_teacher_id
-            WHERE e.org_id=%s AND e.occurred_at>=%s AND e.occurred_at<%s
-              AND (%s::text IS NULL OR c.campus_id=%s)
-            UNION ALL
-            SELECT h.id,h.student_id,h.student_name,NULL,h.course_name,
-                extract(epoch FROM h.occurred_on::timestamp AT TIME ZONE INTERVAL '+08:00')::bigint,
-                NULL,NULL,h.recommended_teacher,h.trial_teacher,TRUE,h.month_only,h.occurred_on::text,h.amount_cents,NULL,NULL
-            FROM workbench_historical_registrations h
-            WHERE h.org_id=%s AND h.occurred_on>=%s AND h.occurred_on<%s AND h.kind='enrollment'
-              AND (%s::text IS NULL OR h.campus_id=%s)
-        ) records ORDER BY occurred_at,id LIMIT 1001''', (*live, *history)).fetchall()
-        renewals = db.execute(f'''SELECT * FROM (
-            SELECT r.id,r.student_id,s.name AS student_name,
-                r.course_id,co.name AS course_name,r.units_added,r.amount_cents,r.unit_price_cents,
-                {RENEWAL_REPORT_TIME} AS occurred_at,r.source_ref,r.reason,u.display_name AS actor_name,followup.display_name AS followup_teacher_name,
-                FALSE AS historical,FALSE AS month_only,NULL::text AS occurred_on,{RENEWAL_DETAIL_GIFTS} AS gifted_units
-            FROM {RENEWAL_DETAIL_SOURCE}
-            JOIN students s ON s.org_id=r.org_id AND s.id=r.student_id
-            JOIN courses co ON co.org_id=r.org_id AND co.id=r.course_id
-            JOIN users u ON u.org_id=r.org_id AND u.id=r.actor_id
-            LEFT JOIN users followup ON followup.org_id=r.org_id AND followup.id=r.followup_teacher_id
-            WHERE r.org_id=%s AND {RENEWAL_REPORT_TIME}>=%s AND {RENEWAL_REPORT_TIME}<%s
-              AND (%s::text IS NULL OR r.campus_id=%s)
-            UNION ALL
-            SELECT h.id,h.student_id,h.student_name,NULL,h.course_name,NULL,h.amount_cents,NULL,
-                extract(epoch FROM h.occurred_on::timestamp AT TIME ZONE INTERVAL '+08:00')::bigint,
-                NULL,NULL,NULL,h.followup_teacher,TRUE,h.month_only,h.occurred_on::text,NULL
-            FROM workbench_historical_registrations h
-            WHERE h.org_id=%s AND h.occurred_on>=%s AND h.occurred_on<%s AND h.kind='renewal'
-              AND (%s::text IS NULL OR h.campus_id=%s)
-        ) records ORDER BY occurred_at,id LIMIT 1001''', (*live, *history)).fetchall()
-        truncated = len(enrollments) > 1000 or len(renewals) > 1000
+        enrollments = self._monthly_detail_rows(db, live, history, 'enrollment', limit=detail_limit+1)
+        renewals = self._monthly_detail_rows(db, live, history, 'renewal', limit=detail_limit+1)
+        truncated = len(enrollments) > detail_limit or len(renewals) > detail_limit
         unrecorded_units = renewed.pop('unrecorded_renewal_units')
         overall = {'new_students': enrolled['new_students'], **renewed}
         return {'campus_id': campus_id, 'month': selected.strftime('%Y-%m'), 'month_start': selected.isoformat(),
                 'month_end': (next_month - timedelta(days=1)).isoformat(),
                 'timezone': 'Asia/Shanghai', 'generated_at': now, 'final_period': now >= end,
                 'overall': overall,
+                'refunds': self._refund_rows(db,org_id,campus_id,start,end),
                 'receipts': {'enrollment_amount_cents': enrolled['enrollment_amount_cents'],
                              'unrecorded_enrollment_amounts': enrolled['unrecorded_enrollment_amounts'],
                              'unrecorded_renewal_units': unrecorded_units},
-                'enrollments': [dict(row) for row in enrollments[:1000]],
-                'renewals': [dict(row) for row in renewals[:1000]], 'details_truncated': truncated}
+                'enrollments': [dict(row) for row in enrollments[:detail_limit]],
+                'renewals': [dict(row) for row in renewals[:detail_limit]], 'details_truncated': truncated}
 
-    def admin_monthly_report(self, token, month=None):
+    def owner_campus_overview(self, token):
+        def run(db, actor):
+            if 'owner' not in actor['roles']:
+                raise Problem(403,'owner_required','需要老板身份')
+            org, now = actor['org_id'], self.clock()
+            current, start, end = self._monthly_period(None)
+            previous, prior, _ = self._monthly_period((current-timedelta(days=1)).strftime('%Y-%m'))
+            after = (current.replace(day=28)+timedelta(days=4)).replace(day=1)
+            # Keep campus totals independent of teacher counts, including joint lessons.
+            rows = db.execute(f"""WITH sales AS (
+                SELECT c.campus_id,e.occurred_at>=%s AS current_period,'enrollment' AS kind,ep.amount_cents
+                FROM enrollment_records e JOIN classes c ON c.org_id=e.org_id AND c.id=e.class_id
+                LEFT JOIN enrollment_payments ep ON ep.enrollment_id=e.id
+                WHERE e.org_id=%s AND e.occurred_at>=%s AND e.occurred_at<%s
+                UNION ALL
+                SELECT r.campus_id,{RENEWAL_REPORT_TIME}>=%s,'renewal',r.amount_cents FROM {RENEWAL_REPORT_SOURCE}
+                WHERE r.org_id=%s AND {RENEWAL_REPORT_TIME}>=%s AND {RENEWAL_REPORT_TIME}<%s
+                UNION ALL
+                SELECT campus_id,occurred_on>=%s,kind,amount_cents FROM workbench_historical_registrations
+                WHERE org_id=%s AND occurred_on>=%s AND occurred_on<%s
+            ), payments AS (
+                SELECT campus_id,current_period,sum(amount_cents) FILTER(WHERE kind='enrollment') AS enrolled,
+                    sum(amount_cents) FILTER(WHERE kind='renewal') AS renewed,
+                    count(*) FILTER(WHERE amount_cents IS NULL) AS unknown
+                FROM sales GROUP BY campus_id,current_period
+            ), attendance AS (
+                SELECT l.campus_id,l.starts_at>=%s AS current_period,count(*) AS expected,
+                    count(*) FILTER(WHERE ar.status='arrived') AS arrived
+                FROM lessons l JOIN lesson_students ls ON ls.org_id=l.org_id AND ls.lesson_id=l.id AND ls.expected
+                LEFT JOIN attendance_records ar ON ar.org_id=l.org_id AND ar.lesson_id=l.id AND ar.student_id=ls.student_id
+                WHERE l.org_id=%s AND l.starts_at>=%s AND l.starts_at<%s AND l.ends_at<=%s AND l.state='scheduled'
+                GROUP BY l.campus_id,current_period
+            ), sites AS (
+                SELECT id,name FROM campuses WHERE org_id=%s
+                UNION ALL SELECT NULL,'未分配校区' WHERE EXISTS (SELECT 1 FROM sales WHERE campus_id IS NULL)
+                    OR EXISTS (SELECT 1 FROM attendance WHERE campus_id IS NULL)
+            )
+            SELECT c.name,c.id,v.current_period,coalesce(p.enrolled,0) AS enrolled,coalesce(p.renewed,0) AS renewed,
+                coalesce(p.unknown,0) AS unknown,coalesce(a.arrived,0) AS arrived,coalesce(a.expected,0) AS expected
+            FROM sites c CROSS JOIN (VALUES(TRUE),(FALSE)) v(current_period)
+            LEFT JOIN payments p ON p.campus_id IS NOT DISTINCT FROM c.id AND p.current_period=v.current_period
+            LEFT JOIN attendance a ON a.campus_id IS NOT DISTINCT FROM c.id AND a.current_period=v.current_period
+            ORDER BY c.name,c.id,v.current_period DESC""",
+                (start,org,prior,end,start,org,prior,end,current,org,previous,after,start,org,prior,end,now,org)).fetchall()
+            return {'month':current.strftime('%Y-%m'),'previous':previous.strftime('%Y-%m'),'items':rows}
+        return self.command(token,'user',run)
+
+    def admin_monthly_report(self, token, month=None, *, compact=False):
         def run(db, actor):
             self._require_campus_operations(actor, read_only=True)
             selected, start, end = self._monthly_period(month)
-            return self._monthly_report_data(db, actor['org_id'], selected, start, end, self.clock(), actor.get('campus_id'))
+            return self._monthly_report_data(db, actor['org_id'], selected, start, end, self.clock(),
+                                             actor.get('campus_id'), detail_limit=20 if compact else 1000)
         return self.command(token, 'user', run)
 
 
@@ -3486,7 +4149,7 @@ class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, Ca
 
     def teacher_lesson(self, token, lesson_id):
         def run(db, actor):
-            lesson = db.execute('''SELECT l.*,EXISTS(SELECT 1 FROM annual_program_classes ac
+            lesson = db.execute('''SELECT l.*,c.name AS class_name,EXISTS(SELECT 1 FROM annual_program_classes ac
                 JOIN lesson_charge_rules r ON r.org_id=l.org_id AND r.lesson_id=l.id AND r.charge_units=0
                 WHERE ac.org_id=l.org_id AND ac.class_id=l.class_id) AS annual_fee_class,
                 EXISTS(SELECT 1 FROM lesson_flexible_checkins f WHERE f.org_id=l.org_id AND f.lesson_id=l.id)
@@ -3500,8 +4163,9 @@ class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, Ca
             students = db.execute('''SELECT ls.student_id,s.name,s.active AS student_active,ls.expected,ls.charge_units,
                     ar.status,ar.revision AS attendance_revision,sb.units AS balance_units,
                     sb.revision AS balance_revision,fp.id IS NOT NULL AS face_registered,
-                    s.active AND fp.avatar_ciphertext IS NOT NULL AS face_avatar,
-                    outbound_class.name AS temporary_transfer_to,inbound_class.name AS temporary_transfer_from,
+                    s.active AND fp.avatar_consent_ref IS NOT NULL AND fp.avatar_ciphertext IS NOT NULL AS face_avatar,
+                    fp.avatar_consent_ref IS NOT NULL AS avatar_allowed,
+                    tl.id AS temporary_target_id,outbound_class.name AS temporary_transfer_to,inbound_class.name AS temporary_transfer_from,
                     tl.starts_at AS temporary_target_starts_at,tl.ends_at AS temporary_target_ends_at,
                     tl.state AS temporary_target_state,
                     tf.lesson_id IS NOT NULL AS temporary_target_flexible,
@@ -3532,14 +4196,43 @@ class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, Ca
                 WHERE ls.org_id=%s AND ls.lesson_id=%s ORDER BY s.name,s.id''',
                 (actor['id'], actor['org_id'], lesson_id)).fetchall()
             opens_at, closes_at = self._teacher_checkin_window(lesson)
-            return {'lesson': dict(lesson, checkin_opens_at=opens_at, checkin_closes_at=closes_at),
+            return {'lesson': dict(lesson, checkin_opens_at=opens_at, checkin_closes_at=closes_at, server_now=self.clock()),
                     'students': [dict(row) for row in students]}
+        return self.command(token, 'user', run)
+
+    def admin_avatar_consent(self, token, student_id, data=None):
+        def run(db, actor):
+            self._require_campus_administrator(actor)
+            self._scope_student_write(db, actor, student_id)
+            profile = db.execute('''SELECT f.id AS profile_id,f.avatar_revision AS revision,
+                    f.avatar_consent_ref AS reference,f.avatar_ciphertext IS NOT NULL AS stored
+                FROM face_profiles f JOIN students s ON s.org_id=f.org_id AND s.id=f.student_id
+                WHERE f.org_id=%s AND f.student_id=%s AND f.active AND s.archived_at IS NULL
+                FOR UPDATE OF f''', (actor['org_id'], student_id)).fetchone()
+            if not profile:
+                raise Problem(404, 'face_profile_missing', '暂无有效人脸档案，请刷新名单')
+            if data is None:
+                return profile
+            if profile['profile_id'] != data['profile_id'] or profile['revision'] != data['revision']:
+                raise Problem(409, 'avatar_consent_changed', '档案或授权已变更，请重新打开确认')
+            grant = data['action'] == 'grant'
+            ref = data.get('reference','').strip() if grant else None
+            if grant and not ref:
+                raise Problem(422, 'avatar_consent_required', '请登记单独保存名单头像的授权凭证编号')
+            db.execute('''UPDATE face_profiles SET avatar_consent_ref=%s,avatar_revision=avatar_revision+1,
+                    avatar_ciphertext=CASE WHEN %s AND avatar_consent_ref IS NOT NULL THEN avatar_ciphertext ELSE NULL END
+                WHERE org_id=%s AND id=%s''', (ref, grant, actor['org_id'], profile['profile_id']))
+            self._audit(db, actor, 'student_avatar_consent', profile['profile_id'],
+                        {'student_id':student_id, 'action':data['action'], 'revision':profile['revision']+1}, self.clock())
+            return {'enabled': grant}
         return self.command(token, 'user', run)
 
     def student_face_avatar(self, token, student_id, *, lesson_id=None, class_id=None):
         def run(db, actor):
             org_id = actor['org_id']
-            teacher_only = 'teacher' in actor['roles'] and not {'admin', 'campus_admin', 'owner'} & actor['roles']
+            if 'owner' in actor['roles']:
+                raise Problem(403, 'avatar_forbidden', '当前身份不可查看学生头像')
+            teacher_only = 'teacher' in actor['roles'] and not {'admin', 'campus_admin'} & actor['roles']
             if lesson_id is not None:
                 if teacher_only:
                     lesson = db.execute('''SELECT class_id FROM lessons WHERE org_id=%s AND id=%s''',
@@ -3565,7 +4258,7 @@ class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, Ca
             if allowed:
                 row = db.execute('''SELECT f.id,f.avatar_ciphertext FROM face_profiles f
                     JOIN students s ON s.org_id=f.org_id AND s.id=f.student_id AND s.active AND s.archived_at IS NULL
-                    WHERE f.org_id=%s AND f.student_id=%s AND f.active AND f.avatar_ciphertext IS NOT NULL''',
+                    WHERE f.org_id=%s AND f.student_id=%s AND f.active AND f.avatar_consent_ref IS NOT NULL AND f.avatar_ciphertext IS NOT NULL''',
                     (org_id, student_id)).fetchone()
                 if row:
                     return FaceCipher(self.face_key).decrypt_avatar(org_id, student_id, row['id'], row['avatar_ciphertext'])
@@ -3736,7 +4429,8 @@ class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, Ca
                 raise Problem(409, 'face_model_mismatch', '人脸模型版本不一致，请刷新页面后重新采集')
             frames = validate_frames(data['descriptors'])
             fact, now = self._teacher_face_attendance(db, actor, lesson, student_id)
-            profile = db.execute('''SELECT id,model_version,descriptor_ciphertext,avatar_ciphertext IS NOT NULL AS has_avatar
+            profile = db.execute('''SELECT id,model_version,descriptor_ciphertext,avatar_revision,avatar_consent_ref IS NOT NULL AS avatar_allowed,
+                avatar_ciphertext IS NOT NULL AS has_avatar
                 FROM face_profiles
                 WHERE org_id=%s AND student_id=%s AND active''', (actor['org_id'], student_id)).fetchone()
             if not profile:
@@ -3757,10 +4451,12 @@ class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, Ca
                                                   fact['balance_revision'], now,
                                                   '教师网页人脸签到扣课时')
             self._queue_wechat_attendance(db, actor, fact, units, now, now)
-            if not profile['has_avatar'] and (portrait := checked_avatar(avatar)):
+            if profile['avatar_allowed'] and not profile['has_avatar'] and (portrait := checked_avatar(avatar)):
                 encrypted = cipher.encrypt_avatar(actor['org_id'], student_id, profile['id'], portrait, secrets.token_bytes(12))
                 db.execute('''UPDATE face_profiles SET avatar_ciphertext=%s
-                    WHERE id=%s AND active AND avatar_ciphertext IS NULL''', (encrypted, profile['id']))
+                    WHERE id=%s AND active AND avatar_ciphertext IS NULL
+                      AND avatar_consent_ref IS NOT NULL AND avatar_revision=%s''',
+                    (encrypted, profile['id'], profile['avatar_revision']))
             response = dict(accepted=True, duplicate=False, event_id=event_id,
                             event_ref=reference, lesson_id=lesson_id,
                             student_id=student_id, student_name=student['name'],
@@ -3779,6 +4475,8 @@ class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, Ca
             result = {key: actor[key] for key in ('id', 'org_id', 'kind')}
             if actor['kind'] == 'user':
                 result.update(login=actor['login'], display_name=actor['display_name'], roles=sorted(actor['roles']))
+                if actor['legacy_password']:
+                    result['legacy_password'] = True
                 personal = db.execute('SELECT display_name FROM user_personal_profiles WHERE org_id=%s AND user_id=%s',
                                       (actor['org_id'], actor['id'])).fetchone()
                 if personal:
@@ -3839,40 +4537,51 @@ class RuntimeStore(Workbench, KpiReports, StaffWorkflows, BalancePermissions, Ca
                         registered_name=actor['display_name'])
         return self.command(token, 'user', run)
 
+    def _confirm_password(self,db,actor,current):
+        key = (actor['org_id'],actor['id'])
+        db.execute('SELECT id FROM users WHERE org_id=%s AND id=%s FOR UPDATE', key).fetchone()
+        now = self.clock()
+        fresh_session = db.execute('''SELECT 1 FROM auth_sessions WHERE org_id=%s AND user_id=%s AND token_hash=%s
+            AND revoked_at IS NULL AND expires_at>%s''', (*key,actor['session_digest'],now)).fetchone()
+        if not fresh_session:
+            raise Problem(401, 'unauthorized', '请重新登录')
+        bucket = 'self-password:' + token_digest(':'.join(key))
+        limit = db.execute('SELECT * FROM runtime_login_limits WHERE bucket=%s',(bucket,)).fetchone()
+        if limit and limit['blocked_until'] > now:
+            return Problem(429, 'personal_password_limited', '尝试过于频繁，请稍后再试')
+        credentials = db.execute('SELECT password_hash FROM user_credentials WHERE org_id=%s AND user_id=%s',
+                                 key).fetchone()
+        if not current:
+            return Problem(422,'operator_password_required','请重新输入你自己的登录密码')
+        if not verify_password(current,credentials['password_hash'] if credentials else None,enforce_length=False):
+            start, failures = now, 1
+            if limit and now - limit['window_start'] < 300:
+                start, failures = limit['window_start'], limit['failures'] + 1
+            db.execute('''INSERT INTO runtime_login_limits VALUES(%s,%s,%s,%s) ON CONFLICT(bucket) DO UPDATE
+                SET failures=excluded.failures,window_start=excluded.window_start,blocked_until=excluded.blocked_until''',
+                (bucket,failures,start,now+300 if failures>=5 else 0))
+            return Problem(422, 'personal_password_current', '当前密码不正确')
+        db.execute('DELETE FROM runtime_login_limits WHERE bucket=%s',(bucket,))
+        return None
+
     def change_personal_password(self, token, current, new):
+        validate_new_password(new)
         if not new.strip() or len(new.encode('utf-8')) > 1024:
             raise Problem(422, 'personal_password_invalid', '请输入有效的新密码')
 
         def run(db, actor):
+            error = self._confirm_password(db,actor,current)
+            if error:
+                return error
             key = (actor['org_id'],actor['id'])
-            db.execute('SELECT id FROM users WHERE org_id=%s AND id=%s FOR UPDATE', key).fetchone()
             now = self.clock()
-            fresh_session = db.execute('''SELECT 1 FROM auth_sessions WHERE org_id=%s AND user_id=%s AND token_hash=%s
-                AND revoked_at IS NULL AND expires_at>%s''', (*key,actor['session_digest'],now)).fetchone()
-            if not fresh_session:
-                raise Problem(401, 'unauthorized', '请重新登录')
-            bucket = 'self-password:' + token_digest(':'.join(key))
-            limit = db.execute('SELECT * FROM runtime_login_limits WHERE bucket=%s',(bucket,)).fetchone()
-            if limit and limit['blocked_until'] > now:
-                return Problem(429, 'personal_password_limited', '尝试过于频繁，请稍后再试')
-            credentials = db.execute('SELECT password_hash FROM user_credentials WHERE org_id=%s AND user_id=%s',
-                                     key).fetchone()
-            if not verify_password(current,credentials['password_hash'] if credentials else None,enforce_length=False):
-                start, failures = now, 1
-                if limit and now - limit['window_start'] < 300:
-                    start, failures = limit['window_start'], limit['failures'] + 1
-                db.execute('''INSERT INTO runtime_login_limits VALUES(%s,%s,%s,%s) ON CONFLICT(bucket) DO UPDATE
-                    SET failures=excluded.failures,window_start=excluded.window_start,blocked_until=excluded.blocked_until''',
-                    (bucket,failures,start,now+300 if failures>=5 else 0))
-                return Problem(422, 'personal_password_current', '当前密码不正确')
             if current == new:
                 return Problem(422, 'personal_password_unchanged', '新密码需要与当前密码不同')
             db.execute('UPDATE user_credentials SET password_hash=%s,changed_at=%s WHERE org_id=%s AND user_id=%s',
                        (password_hash(new,enforce_length=False),now,*key))
-            db.execute('UPDATE users SET password_reset_required=FALSE WHERE org_id=%s AND id=%s', key)
+            db.execute('UPDATE users SET password_reset_required=FALSE,legacy_password=FALSE,activation_expires_at=NULL WHERE org_id=%s AND id=%s', key)
             db.execute('''INSERT INTO user_versions VALUES(%s,%s,1,%s) ON CONFLICT(org_id,user_id)
                 DO UPDATE SET version=user_versions.version+1,updated_at=excluded.updated_at''',(*key,now))
-            db.execute('DELETE FROM runtime_login_limits WHERE bucket=%s',(bucket,))
             revoked = self._revoke_user_sessions(db,*key,now)
             self._audit(db,actor,'personal_password_changed',actor['id'],{'sessions_revoked':revoked},now)
             return {'password_changed':True}

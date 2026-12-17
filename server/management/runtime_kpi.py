@@ -100,7 +100,7 @@ def _xlsx_text(cell, namespace, strings, percent_styles):
     return value.strip()
 
 
-def _workbook_rows(content, *, expand_merges=False):
+def _workbook_rows(content, *, expand_merges=False, metadata=None):
     ns = '{' + WORKBOOK_NS + '}'
     with ZipFile(BytesIO(content)) as archive:
         files = archive.namelist()
@@ -109,6 +109,8 @@ def _workbook_rows(content, *, expand_merges=False):
         workbook = _workbook_xml(archive, 'xl/workbook.xml')
         sheets = workbook.findall(f'{ns}sheets/{ns}sheet')
         sheet = next((entry for entry in sheets if entry.get('name') == 'KPI'), sheets[0])
+        if metadata is not None:
+            metadata['sheet'] = sheet.get('name') or 'KPI'
         relationship = sheet.get('{' + OFFICE_REL_NS + '}id')
         links = _workbook_xml(archive, 'xl/_rels/workbook.xml.rels')
         link = next(row for row in links.findall('{' + PACKAGE_REL_NS + '}Relationship')
@@ -174,7 +176,18 @@ def _validate_kpi_result(values, row_number):
         raise Problem(422, 'kpi_value', f'请核对第 {row_number} 行的 KPI 分数、考核档和排名') from None
 
 
-def _read_sample_layout(rows, header_index):
+def _kpi_errors(issues):
+    for issue in issues:
+        number = str(issue['row'])
+        issue['row'] = int(number) if number.isdecimal() and len(number)<=7 else '?'
+    issues.sort(key=lambda issue:issue['row'] if issue['row']!='?' else 10_000_000)
+    summary = '。'.join(f"第 {i['row']} 行 {i['column']} · {i['message']}" for i in issues[:4])
+    error = Problem(422,issues[0]['code'],f"共 {len(issues)} 处需核对。"+summary)
+    error.kpi_issues = issues
+    raise error
+
+
+def _read_sample_layout(rows, header_index, issues):
     if len(rows) - header_index - 1 > 250:
         raise Problem(422, 'kpi_rows', '请填写 1 至 250 位教师的考核结果')
     _, raw_header = rows[header_index]
@@ -186,60 +199,80 @@ def _read_sample_layout(rows, header_index):
             or any(i == 21 or i > 26 for i in header)):
         raise Problem(422, 'kpi_headers', '请按模板保留左侧分数明细表及右侧排名表的列标题')
     details, rankings = {}, {}
+    def flag(row, column, value, message, code='kpi_value'):
+        issues.append(dict(row=row,column=column,value=str(value or '')[:80],message=message,code=code))
     campus = ''
     for row_number, raw in rows[header_index + 1:]:
         cells = {column: _clean_cell(value) for column, value in raw.items()}
-        if any(value and (index == 21 or index > 26) for index, value in cells.items()):
-            raise Problem(422, 'kpi_headers', f'第 {row_number} 行的内容超出明细表和排名表范围')
-        if any(cells.get(index) for index in range(1, 21)):
+        if any(value and (index==21 or index>26) for index,value in cells.items()):
+            flag(row_number,'U / AA+','','请移除明细和排名区域以外的内容','kpi_headers')
+        if any(cells.get(i) for i in range(1,21)):
             campus = cells.get(2) or campus
             name = cells.get(3)
-            if not campus or not name or len(campus) > 80 or len(name) > 80:
-                raise Problem(422, 'kpi_identity', f'请核对明细表第 {row_number} 行的校区和教师姓名')
-            key = campus, name
-            if key in details:
-                raise Problem(422, 'kpi_identity', f'明细表第 {row_number} 行的校区和教师姓名重复')
-            values = [cells.get(index, '') for index in range(4, 20)]
-            if any(value is None or len(value) > 60 for value in values):
-                raise Problem(422, 'kpi_value', f'请核对明细表第 {row_number} 行的单元格')
+            key = campus,name
+            values = [cells.get(i,'') for i in range(4,20)]
+            if not all(key) or any(len(v)>80 for v in key):
+                flag(row_number,'B/C',name,'请补全明细校区和姓名，单项不超过 80 字','kpi_identity')
+            elif key in details:
+                flag(row_number,'B/C',name,'明细中的校区和姓名重复，请保留一条','kpi_identity')
+            else:
+                details[key] = dict(campus=campus,name=name,row=row_number,values=values)
+            for index,value in enumerate(values,4):
+                if value is None or len(value)>60:
+                    flag(row_number,chr(64+index),value,'请核对公式结果，单项不得超过 60 字')
             try:
                 _score(values[-1])
-            except InvalidOperation:
-                raise Problem(422, 'kpi_value', f'请核对明细表第 {row_number} 行的 KPI 基本得分') from None
-            details[key] = dict(campus=campus, name=name, row=row_number, values=values)
-        if any(cells.get(index) for index in range(22, 27)):
-            key = cells.get(25), cells.get(26)
-            if not all(key) or any(len(value) > 80 for value in key) or key in rankings:
-                raise Problem(422, 'kpi_identity', f'请核对排名表第 {row_number} 行的校区和教师姓名是否缺失或重复')
-            result = [cells.get(index, '') for index in (24, 23, 22)]
-            _validate_kpi_result(result, row_number)
-            rankings[key] = row_number, result, len(rankings)
-    if not 1 <= len(details) <= 250:
-        raise Problem(422, 'kpi_rows', '请填写 1 至 250 位教师的考核结果')
-    for key, row in details.items():
+            except (InvalidOperation,TypeError):
+                flag(row_number,'S',values[-1],'请填写有效的 KPI 基本得分')
+        if any(cells.get(i) for i in range(22,27)):
+            key = cells.get(25),cells.get(26)
+            result = [cells.get(i,'') for i in (24,23,22)]
+            if not all(key) or any(len(v)>80 for v in key) or key in rankings:
+                flag(row_number,'Y/Z',key[1],'请补全排名校区和姓名并去重','kpi_identity')
+            else:
+                rankings[key] = row_number,result,len(rankings)
+            for column,value in zip('XWV',result):
+                try:
+                    if not value or len(value)>60:
+                        raise InvalidOperation
+                    if column!='W':
+                        score = _score(value)
+                        if column=='V' and (score<1 or score!=score.to_integral_value()):
+                            raise InvalidOperation
+                except InvalidOperation:
+                    flag(row_number,column,value,{'X':'请填写有效的 KPI 分数','W':'请填写考核档','V':'名次须为正整数'}[column])
+    if not details and not issues:
+        raise Problem(422,'kpi_rows','请填写 1 至 250 位教师的考核结果')
+    for key,row in details.items():
         if key not in rankings:
-            raise Problem(422, 'kpi_identity', f"明细表第 {row['row']} 行的教师未出现在排名表，请核对校区和姓名")
-        _, result, position = rankings[key]
-        row['values'] = result + row['values']
+            flag(row['row'],'B/C',' · '.join(key),'排名表缺少对应教师，请核对两侧校区和姓名','kpi_identity')
+            continue
+        _,result,position = rankings[key]
+        row['values'] = result+row['values']
         row['ranking_position'] = position
-    for key, (row_number, _, _) in rankings.items():
+    for key,(number,_,_) in rankings.items():
         if key not in details:
-            raise Problem(422, 'kpi_identity', f'排名表第 {row_number} 行的教师未出现在明细表，请核对校区和姓名')
+            flag(number,'Y/Z',' · '.join(key),'明细表缺少对应教师，请核对两侧校区和姓名','kpi_identity')
     return [*REQUIRED_COLUMNS[1:], *DETAIL_COLUMNS], list(details.values()), SAMPLE_LAYOUT
 
 
-def read_kpi_workbook(content):
+def read_kpi_workbook(content, *, diagnostics=None):
+    info = diagnostics if diagnostics is not None else {}
+    issues = info.setdefault('issues',[])
     if not 0 < len(content) <= KPI_UPLOAD_LIMIT:
         raise Problem(422, 'kpi_file_size', '请选择不超过 1 MB 的 Excel 文件')
     try:
-        rows = list(_workbook_rows(content, expand_merges=True))
+        rows = list(_workbook_rows(content, expand_merges=True,metadata=info))
     except (BadZipFile, ElementTree.ParseError, RuntimeError, ValueError, KeyError, IndexError, StopIteration,
             NotImplementedError, OSError, OverflowError):
         raise Problem(422, 'kpi_workbook', '无法读取 Excel，请使用 KPI 模板并保存为 .xlsx') from None
     for index, (_, cells) in enumerate(rows[:5]):
         header = _header_cells(cells)
         if header.get(3) == '教师姓名' and ('KPI基本得分' in header.values() or header.get(22) == '名次'):
-            return _read_sample_layout(rows, index)
+            result = _read_sample_layout(rows,index,issues)
+            if issues and diagnostics is None:
+                _kpi_errors(issues)
+            return result
     if len(rows) < 2 or len(rows) > 251:
         raise Problem(422, 'kpi_rows', '请填写 1 至 250 位教师的考核结果')
     _, header = rows[0]
@@ -339,6 +372,11 @@ class KpiReports:
                     (SAMPLE_LAYOUT, org_id, month or kpi_month(chosen), report['revision'], scope['id'])).fetchall()
                 scope['average_score'] = kpi_average([row['score'] for row in scores])
             scope.pop('id', None)
+            if report and 'performance_reviewer' in actor['roles']:
+                report['history'] = db.execute("""SELECT created_at,detail->>'revision' AS revision,
+                    detail->>'reason' AS reason,detail->'changes' AS changes FROM audit_log
+                    WHERE org_id=%s AND action='workbench_kpi_published' AND detail->>'month'=%s
+                    ORDER BY seq DESC LIMIT 20""",(org_id,chosen)).fetchall()
             return dict(months=months, month=chosen, report=report, personal=personal, image_scope=scope,
                         can_publish='performance_reviewer' in actor['roles'], is_teacher='teacher' in actor['roles'],
                         can_view_personal=can_view_personal)
@@ -379,7 +417,8 @@ class KpiReports:
             now = self.clock()
             if selected > datetime.fromtimestamp(now, CHINA_TZ).date().replace(day=1):
                 raise Problem(422, 'kpi_month', '请选择本月或往期的考核月份')
-            columns, rows, layout = read_kpi_workbook(content)
+            info = {}
+            columns, rows, layout = read_kpi_workbook(content,diagnostics=info)
             org_id = actor['org_id']
             match_values = [row['name'] if layout == SAMPLE_LAYOUT else row['login'] for row in rows]
             directory = self._kpi_staff_directory(db, org_id, layout, match_values)
@@ -391,7 +430,7 @@ class KpiReports:
                     WHERE f.org_id=%s AND f.month=%s""", (org_id, selected)).fetchall()
                 former_staff = {(row['campus'], row['display_name']): row for row in confirmed}
             items = []
-            errors = []
+            errors = info['issues']
             for row in rows:
                 key = (row['campus'], row['name']) if layout == SAMPLE_LAYOUT else row['login']
                 matches = directory.get(key, [])
@@ -403,7 +442,8 @@ class KpiReports:
                 else:
                     identity = ' · '.join(key) if isinstance(key, tuple) else key
                     message = '匹配到多个同名账号' if matches else '未找到匹配的教师或校区管理员账号'
-                    errors.append(f"第 {row['row']} 行{message}（{identity}）")
+                    errors.append(dict(row=row['row'],column='B/C' if layout==SAMPLE_LAYOUT else '登录账号',
+                        value=identity,message=message+'，请核对校区、姓名或历史归属',code='kpi_account'))
                     continue
                 item = dict(user_id=account.get('id'), name=account['display_name'],
                             campus=account['campus'] or '未设置校区', campus_id=account['campus_id'],
@@ -411,13 +451,14 @@ class KpiReports:
                 if former:
                     item['former_staff'] = True
                 if layout == SAMPLE_LAYOUT:
+                    if 'ranking_position' not in row:
+                        continue
                     item['ranking_position'] = row['ranking_position']
                 items.append(item)
             if errors:
-                message = '。'.join(errors[:10])
-                if len(errors) > 10:
-                    message += f'。共 {len(errors)} 条，请核对校区和账号后重新预览'
-                raise Problem(422, 'kpi_account', message)
+                for issue in errors:
+                    issue['sheet'] = info['sheet']
+                _kpi_errors(errors)
             scores_by_campus = {}
             for item in items:
                 if item['campus_id']:
@@ -425,16 +466,37 @@ class KpiReports:
                     scores_by_campus.setdefault(item['campus_id'], []).append(score)
             averages = {campus:kpi_average(scores) for campus,scores in scores_by_campus.items()}
             draft_id = uid()
-            report = db.execute('SELECT revision FROM workbench_kpi_reports WHERE org_id=%s AND month=%s',
+            report = db.execute('SELECT revision,payload,updated_at FROM workbench_kpi_reports WHERE org_id=%s AND month=%s',
                                 (org_id, selected)).fetchone()
             revision = report['revision'] if report else 0
-            payload = Jsonb(dict(columns=columns, items=items, layout=layout))
+            def indexed(records):
+                return {(entry.get('campus_id'),entry.get('user_id') or entry['name']):entry for entry in records}
+            old = indexed(report['payload']['items']) if report else {}
+            new = indexed(items)
+            changes = []
+            for key in dict.fromkeys([*old,*new]):
+                entry = new.get(key) or old[key]
+                if key not in new:
+                    kind = '移除'
+                elif key not in old:
+                    kind = '新增'
+                elif (old[key].get('values')!=entry['values'] or report['payload']['columns']!=columns
+                      or old[key].get('ranking_position')!=entry.get('ranking_position')
+                      or old[key]['name']!=entry['name'] or old[key]['campus']!=entry['campus']):
+                    kind = '变更'
+                else:
+                    continue
+                changes.append(dict(kind=kind,name=entry['name'],campus=entry['campus'],
+                                    before=old[key]['values'][0] if key in old else None,
+                                    after=new[key]['values'][0] if key in new else None))
+            payload = Jsonb(dict(columns=columns,items=items,layout=layout,changes=changes))
             db.execute("""INSERT INTO workbench_kpi_drafts(org_id,user_id,id,month,revision,payload,expires_at)
                 VALUES(%s,%s,%s,%s,%s,%s,%s) ON CONFLICT(org_id,user_id) DO UPDATE
                 SET id=EXCLUDED.id,month=EXCLUDED.month,revision=EXCLUDED.revision,
                     payload=EXCLUDED.payload,expires_at=EXCLUDED.expires_at,campus_images='{}'""",
                 (org_id, actor['id'], draft_id, selected, revision, payload, now + 7200))
             return dict(draft_id=draft_id, month=month, revision=revision, columns=columns, layout=layout,
+                        changes=changes,previous_at=report['updated_at'] if report else None,
                         items=[dict({key: value for key, value in item.items() if key != 'user_id'},
                                     campus_average=averages.get(item['campus_id'])) for item in items])
         return self.command(token, 'user', run)
@@ -460,7 +522,7 @@ class KpiReports:
             return {'received': True}
         return self.command(token, 'user', run)
 
-    def publish_workbench_kpi(self, token, draft_id, image):
+    def publish_workbench_kpi(self, token, draft_id, image, reason=''):
         def run(db, actor):
             self._require_payroll_reviewer(actor)
             self._kpi_image_bytes(image)
@@ -481,6 +543,8 @@ class KpiReports:
             revision = draft['revision']
             if revision != (prior['revision'] if prior else 0):
                 raise Problem(409, 'kpi_changed', '这一期已更新，请重新导入并核对后发布')
+            if revision and (not reason.strip() or len(reason)>200 or '\x00' in reason):
+                raise Problem(422,'kpi_revision_reason','替换已发布结果须填写 1 至 200 字的订正原因')
             items = draft['payload']['items']
             if any('campus_id' not in item for item in items):
                 raise Problem(409, 'kpi_preview_expired', '请重新导入 Excel 以生成校区总表')
@@ -502,7 +566,8 @@ class KpiReports:
             db.execute('DELETE FROM workbench_kpi_drafts WHERE org_id=%s AND user_id=%s AND id=%s',
                        (org_id, actor['id'], draft_id))
             self._audit(db, actor, 'workbench_kpi_published', draft_id,
-                        dict(month=month.isoformat()[:7], revision=revision + 1, teachers=len(draft['payload']['items'])), now)
+                        dict(month=month.isoformat()[:7], revision=revision + 1, teachers=len(items),
+                             reason=reason.strip() if revision else '',changes=draft['payload'].get('changes',[])), now)
             return dict(month=month.isoformat()[:7], revision=revision + 1)
         return self.command(token, 'user', run)
 

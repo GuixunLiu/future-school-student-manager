@@ -201,6 +201,7 @@ function scheduleCanonicalSync(){
           (profile.generation!==sync.generation||profile.profileId!==sync.profileId))return finishRuntimeReissue();
       if(!canonicalRuntime)canonicalRuntime=ManagementSyncRuntime.create({store:canonicalGuardedStore(),profile:canonicalProfile,request:canonicalNativeRequest,metadata:true,historical:true});
       const result=await canonicalRuntime.tick();
+      if(typeof refreshClassSpaceKioskAttendance==='function')refreshClassSpaceKioskAttendance();
       const node=document.getElementById('canonicalSyncStatus');
       if(node&&!result.busy)node.textContent=result.paused?'管理员正在核对迁移，本机记录已保留':
         result.blocked?'有同步冲突待核对，本机记录已保留':
@@ -237,6 +238,16 @@ async function resolveCanonicalConflict(eventRef,button){
 document.addEventListener('click',event=>{
   const button=event.target?.closest?.('[data-resolve-canonical-checkin]');
   if(button)resolveCanonicalConflict(button.dataset.resolveCanonicalCheckin,button);
+});
+function refreshCanonicalConnection(){
+  if(!canonicalModeActive())return;
+  if(typeof refreshClassSpaceKioskAttendance==='function')refreshClassSpaceKioskAttendance();
+  if(typeof navigator==='undefined'||navigator.onLine!==false)scheduleCanonicalSync();
+}
+window.addEventListener('online',refreshCanonicalConnection);
+window.addEventListener('offline',refreshCanonicalConnection);
+document.addEventListener('click',event=>{
+  if(event.target?.closest?.('[data-refresh-kiosk]'))refreshCanonicalConnection();
 });
 window.addEventListener('focus',scheduleCanonicalSync);
 setTimeout(scheduleCanonicalSync,1500);

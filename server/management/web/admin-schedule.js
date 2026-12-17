@@ -2,20 +2,37 @@
 let adminScheduleDate='';
 function scheduleDateKey(seconds){return chinaDateKey(new Date(seconds*1000));}
 function shiftScheduleDay(day,offset){const [year,month,date]=day.split('-').map(Number);return new Date(Date.UTC(year,month-1,date+offset)).toISOString().slice(0,10);}
+function substitutionFields(form,item,choices,cross=false){
+ const originals=item.original_teachers||[];
+ const slot=originals.length>1?staffSelect(form,'本次被替换的教师',originals.map(person=>[person.id,person.name])):null;
+ if(slot&&item.substitute_id)slot.value=item.replaced_teacher_id||originals.find(person=>!person.co)?.id||'';
+ const candidates=choices.filter(person=>!item.original_teacher_ids?.includes(person.id));
+ const teacher=staffSelect(form,'代课教师',candidates.map(person=>[person.id,person.display_name+' · '+(cross?person.campus_name:person.login)]));
+ if(!cross&&item.substitute_id){
+  teacher.add(new Option('恢复原任课安排',':restore'),1);
+  if(candidates.some(person=>person.id===item.substitute_id))teacher.value=item.substitute_id;
+ }
+ const impact=node('p',undefined,'hint');impact.setAttribute('role','status');form.append(impact);
+ const replacedId=()=>teacher.value===':restore'?null:slot?slot.value:originals[0]?.id||null;
+ function showImpact(){
+  const restoring=teacher.value===':restore';
+  if(slot)slot.disabled=restoring;
+  const replaced=originals.find(person=>person.id===replacedId());
+  const substitute=candidates.find(person=>person.id===teacher.value);
+  const names=originals.map(person=>person===replaced?substitute?.display_name:person.name);
+  const after=restoring?'恢复 '+names.join('、'):!replaced&&slot?'请先选择本次被替换的教师':
+   !substitute?'请选择代课教师':'调整后由 '+(names.length?names.join('、'):substitute.display_name)+' 授课';
+  impact.textContent=monthlyTime(item.starts_at)+'–'+lessonTime(item.ends_at)+' · '+(item.expected_count==null?'本班学生':'应到 '+item.expected_count+' 人')+
+   '。当前授课 · '+(item.teacher_names||'未安排')+'。'+after+'。'+
+   (cross?'待'+(substitute?.campus_name||'对方校区')+'管理员确认后生效，课次归开课校区。':'')+'仅影响本节，课时费归实际授课教师，后续排课不变。';
+ }
+ slot?.addEventListener('change',showImpact);teacher.addEventListener('change',showImpact);showImpact();
+ return ()=>({teacher_id:teacher.value===':restore'?null:teacher.value,replaced_teacher_id:replacedId()});
+}
 async function openLessonSubstitute(item){
  const {items}=await api('/v1/admin/teachers');
  const content=directoryDialog('临时代课 · '+item.class_name),form=node('form',undefined,'directory-form');
- content.append(node('p',item.teacher_names?'当前授课教师：'+item.teacher_names:'当前未安排授课教师','hint'));
- if(item.co_teacher_name)content.append(node('p','代替 '+item.primary_teacher_name+' 授课，'+item.co_teacher_name+' 继续共同授课。','hint'));
- const label=node('label','代课教师'),teacher=node('select');teacher.required=true;
- teacher.append(new Option('请选择代课教师',''));
- if(item.substitute_id)teacher.append(new Option('恢复原任课安排',':restore'));
- for(const candidate of items){
-  if(!item.original_teacher_ids?.includes(candidate.id))
-   teacher.append(new Option(candidate.display_name+' · '+candidate.login,candidate.id));
- }
- teacher.value=item.substitute_id||'';
- label.append(teacher);form.append(label);
+ const selection=substitutionFields(form,item,items);
  const reason=scheduleReason(form,'代课原因','例如：原授课教师临时请假');
  const submit=node('button','确认代课安排');submit.type='submit';form.append(submit);content.append(form);
  if(!$('device-dialog').open)$('device-dialog').showModal();
@@ -24,16 +41,55 @@ async function openLessonSubstitute(item){
   event.preventDefault();submit.disabled=true;
   try{
    await api('/v1/admin/lessons/'+encodeURIComponent(item.id)+'/substitute',command({
-    teacher_id:teacher.value===':restore'?null:teacher.value,expected_version:item.version,reason:reason.value.trim(),command_ref:''
+    ...selection(),expected_version:item.version,reason:reason.value.trim(),command_ref:''
    }),'PUT');
    $('device-dialog').close();await adminScheduleDashboard();notify('代课安排已更新');
   }catch(error){showError(error);}finally{submit.disabled=false;}
  });
 }
+function openSubstituteFee(item){
+ const content=directoryDialog('本节代课费 · '+item.class_name),dialog=$('device-dialog'),session=identity;
+ const form=node('form',undefined,'directory-form handover-form'),command=directoryCommandState(form);
+ const current=item.substitute_rate_cents;
+ form.append(node('p',monthlyTime(item.starts_at)+'–'+lessonTime(item.ends_at)+' · 代课老师 '+item.substitute_name,'hint'),
+  node('p','当前按'+(current==null?'课程规则':teachingFeeMoney(current)+' / 人')+'结算。仅调整此老师的这一节课，其他老师和学生课时不变。','hint'));
+ const mode=staffSelect(form,'计费方式',[['special','按本节特殊费率'],...(current==null?[]:[['default','恢复课程规则']])]);
+ mode.value='special';
+ const rate=field(form,'每位实到学生（元）','number');rate.min='0';rate.step='0.01';rate.max='1000000';
+ if(current!=null)rate.value=(current/100).toFixed(2);
+ const reason=scheduleReason(form,'调整原因','例如，已确认本节临时代课标准');
+ const summary=node('p',undefined,'hint'),confirm=node('label',undefined,'check directory-confirm'),check=node('input');
+ summary.setAttribute('aria-live','polite');check.type='checkbox';check.required=true;
+ confirm.append(check,node('span','已核对代课老师、课次和计费方式'));
+ const submit=node('button','确认本节代课费');submit.type='submit';form.append(summary,confirm,submit);content.append(form);
+ function update(){
+  check.checked=false;
+  rate.disabled=mode.value!=='special';rate.parentElement.hidden=rate.disabled;
+  summary.textContent=mode.value==='default'?'恢复后按课程规则和实际到课人数结算。':
+   rate.value&&rate.validity.valid?'若应到的 '+item.expected_count+' 人全部到课，预计 '+teachingFeeMoney(Math.round(rate.valueAsNumber*100)*item.expected_count)+'。最终按实到人数结算。':'请填写每人费率，0 元表示本节不计费。';
+ }
+ mode.onchange=update;rate.oninput=update;update();
+ if(!dialog.open)dialog.showModal();
+ form.onsubmit=async e=>{
+  e.preventDefault();if(submit.disabled)return;
+  submit.disabled=true;
+  try{
+   await api('/v1/admin/lessons/'+encodeURIComponent(item.id)+'/substitute-fee',command({
+    teacher_id:item.substitute_id,expected_version:item.version,reason:reason.value.trim(),
+    rate_cents:rate.disabled?null:Math.round(rate.valueAsNumber*100)
+   }),'PUT');
+   if(session!==identity||!form.isConnected||!dialog.open)return;
+   dialog.close();await adminScheduleDashboard();notify('本节代课费已更新');
+  }catch(error){if(form.isConnected&&dialog.open)showError(error);}
+  finally{submit.disabled=false;}
+ };
+}
 function scheduleOperations(item,serverTime,desktop=false){
  if(hasStaffRole('owner')){
   const operations=node(desktop?'td':'div',undefined,'directory-actions');
   operations.append(button('查看签到',()=>openCancelledLesson(item),'secondary'));
+  if(ownerManagesOrganization()&&item.substitute_id&&item.state==='scheduled'&&item.starts_at>serverTime&&item.processed_count===0)
+   operations.append(button('本节代课费',()=>openSubstituteFee(item),'secondary'));
   return operations;
  }
  const operations=node(desktop?'td':'div',undefined,'directory-actions'),editable=item.state==='scheduled'&&item.starts_at>serverTime&&item.processed_count===0;
@@ -41,12 +97,14 @@ function scheduleOperations(item,serverTime,desktop=false){
   operations.append(button('查看签到',()=>openCancelledLesson(item),'secondary'));
   return operations;
  }
- if(item.state==='scheduled'&&item.starts_at>serverTime){
-  const substitute=button(item.substitute_id?'调整代课':'安排代课',()=>openLessonSubstitute(item),'secondary');
+ if(editable&&item.substitute_rate_cents!=null){
+  operations.append(node('span','更换代课老师前，请老板先恢复默认费率。','hint'));
+ }else if(editable){
+  const substitute=button(item.substitute_id?'调整本次代课':'本次代课',()=>openLessonSubstitute(item),'secondary');
   operations.append(substitute);
   if(hasStaffRole('campus_admin'))operations.append(button('跨校区代课',()=>openCrossCampusLesson(item),'secondary'));
  }
- if(editable){const reschedule=button('临时调课',()=>openScheduleReschedule(item),'secondary'),cancel=button('取消课次',()=>openScheduleCancel(item),'secondary danger');if(desktop){reschedule.dataset.action='reschedule-lesson';cancel.dataset.action='cancel-lesson';reschedule.dataset.lessonId=item.id;cancel.dataset.lessonId=item.id;}operations.append(reschedule,cancel);}
+ if(editable){const reschedule=button('整班改时间',()=>openScheduleReschedule(item),'secondary'),cancel=button('取消课次',()=>openScheduleCancel(item),'secondary danger');if(desktop){reschedule.dataset.action='reschedule-lesson';cancel.dataset.action='cancel-lesson';reschedule.dataset.lessonId=item.id;cancel.dataset.lessonId=item.id;}operations.append(reschedule,cancel);}
  else if(item.state==='cancelled'){const review=button('处理签到',()=>openCancelledLesson(item),'secondary');review.dataset.action='review-cancelled';review.dataset.lessonId=item.id;operations.append(review);}
  else if(!operations.childElementCount)operations.append(node('span',item.processed_count?'已有 '+item.processed_count+' 人处理，保留原课次':'课次已开始，仅可查看','hint'));
  return operations;
@@ -54,7 +112,8 @@ function scheduleOperations(item,serverTime,desktop=false){
 function scheduleLessonTable(items,serverTime){
  const section=node('section',undefined,'panel'),table=directoryTable(['开始时间','班级与课程','授课教师','扣课规则','应到 / 已到 / 请假 / 未签到','状态','课次操作']),cards=node('div',undefined,'schedule-mobile-list');section.append(node('h2','当日课次'));
  if(!items.length){section.append(node('div','这一天没有课次','empty'));return section;}
- for(const item of items){const row=node('tr'),course=item.class_name+(item.course_name?' · '+item.course_name:''),charge=item.charge_units===0?'只记出勤':item.charge_units===null?'—':teacherLessonHours(item.charge_units)+' · 规则 v'+item.charge_rule_revision,counts=item.expected_count+' / '+item.arrived_count+' / '+item.leave_count+' / '+item.missing_count,state=(item.state==='scheduled'?'正常':'已取消')+' · 资料 v'+item.version;
+ for(const item of items){const row=node('tr'),course=item.class_name+(item.course_name?' · '+item.course_name:''),charge=item.charge_units===0?'只记出勤':item.charge_units===null?'—':teacherLessonHours(item.charge_units)+' · 规则 v'+item.charge_rule_revision,counts=item.expected_count+' / '+item.arrived_count+' / '+item.leave_count+' / '+item.missing_count,state=(item.state==='scheduled'?'正常':'已取消')+' · 资料 v'+item.version+
+   (item.substitute_rate_cents==null?'':' · '+item.substitute_name+' 代课 '+teachingFeeMoney(item.substitute_rate_cents)+' / 人');
   const time=item.flexible_checkin?flexibleCheckinLabel(item):monthlyTime(item.starts_at);
   row.append(node('td',time),node('td',course),node('td',item.teacher_names||'未安排'),node('td',charge),node('td',counts),node('td',state),scheduleOperations(item,serverTime,true));table.body.append(row);
   const card=node('article',undefined,'item schedule-mobile-card');card.append(node('h3',time+' · '+course),node('p','授课教师：'+(item.teacher_names||'未安排')+'　｜　'+charge),node('p','应到 / 已到 / 请假 / 未签到：'+counts),node('p',state),scheduleOperations(item,serverTime));cards.append(card);
@@ -178,15 +237,23 @@ async function adminScheduleDashboard(day=adminScheduleDate||chinaToday(),receip
 function scheduleConflict(error,day){if(error.status===409){$('device-dialog').close();adminScheduleDashboard(day).then(()=>notify(error.message)).catch(showError);return true;}return false;}
 function scheduleReason(form,title,placeholder){const label=node('label',title),reason=node('textarea');reason.required=true;reason.maxLength=200;reason.className='directory-reason';reason.placeholder=placeholder;label.append(reason);form.append(label);return reason;}
 function openScheduleReschedule(item){
- const content=directoryDialog('临时调课 · '+item.class_name),form=node('form',undefined,'directory-form');content.append(node('p','原时间：'+monthlyTime(item.starts_at)+'；授课教师：'+(item.teacher_names||'未安排'),'hint'));
+ const content=directoryDialog('整班改时间 · '+item.class_name),form=node('form',undefined,'directory-form');content.append(node('p','原时间：'+monthlyTime(item.starts_at)+'；授课教师：'+(item.teacher_names||'未安排'),'hint'));
  const start=field(form,'新开始时间（北京时间）','datetime-local'),end=field(form,'新结束时间（北京时间）','datetime-local');start.value=chinaDateTimeLocal(new Date(item.starts_at*1000));end.value=chinaDateTimeLocal(new Date(item.ends_at*1000));const reason=scheduleReason(form,'调课原因','例如：教室调整，已与教师确认');
- const checkLabel=node('label',undefined,'check directory-confirm'),check=node('input');check.type='checkbox';check.required=true;checkLabel.append(check,node('span','已核对新时间'));form.append(checkLabel,node('p','只调整这一节。其他课次继续按常规时间上课。','hint'));
+ const checkLabel=node('label',undefined,'check directory-confirm'),check=node('input');check.type='checkbox';check.required=true;checkLabel.append(check,node('span','已核对新时间'));const preview=node('p',undefined,'hint');preview.setAttribute('role','status');
+ form.append(preview,checkLabel);
+ function showTime(){
+  check.checked=false;
+  start.setCustomValidity('');end.setCustomValidity('');
+  preview.textContent='本节整班'+(item.expected_count==null?'':' '+item.expected_count+' 人')+'调整至 '+start.value.replace('T',' ')+' 至 '+end.value.replace('T',' ')+'。其他课次时间不变。';
+ }
+ start.addEventListener('input',showTime);end.addEventListener('input',showTime);showTime();
  const submit=node('button','确认调整时间');submit.type='submit';form.append(submit);content.append(form);if(!$('device-dialog').open)$('device-dialog').showModal();const command=directoryCommandState(form);
  form.addEventListener('submit',async event=>{event.preventDefault();const startsAt=Math.floor(Date.parse(start.value+':00+08:00')/1000),endsAt=Math.floor(Date.parse(end.value+':00+08:00')/1000);if(!Number.isFinite(startsAt)){start.setCustomValidity('请选择有效的开始时间');start.reportValidity();return;}start.setCustomValidity('');if(!Number.isFinite(endsAt)||endsAt<=startsAt||endsAt-startsAt>12*3600){end.setCustomValidity('结束时间必须晚于开始时间，且时长不超过 12 小时');end.reportValidity();return;}end.setCustomValidity('');const payload=command({starts_at:startsAt,ends_at:endsAt,expected_version:item.version,reason:reason.value.trim(),command_ref:''});submit.disabled=true;
   try{const result=await api('/v1/admin/lessons/'+encodeURIComponent(item.id),payload,'PUT');$('device-dialog').close();await adminScheduleDashboard(scheduleDateKey(result.starts_at),{kind:'reschedule',result});notify('课次时间已调整；名单和课时账本未改变');}catch(error){if(!scheduleConflict(error,scheduleDateKey(item.starts_at)))showError(error);}finally{if(submit.isConnected)submit.disabled=false;}});
  for(const input of [start,end])input.addEventListener('input',()=>input.setCustomValidity(''));
 }
-async function openCancelledLesson(item,readOnly=hasStaffRole('owner')||item.flexible_checkin){
+async function openCancelledLesson(item,readOnly=hasStaffRole('owner')||item.flexible_checkin,focusStudent=null){
+ let focusRow;
  const data=await api('/v1/admin/lessons/'+encodeURIComponent(item.id)),lesson=data.lesson;
  if(!readOnly&&lesson.state!=='cancelled')throw Error('课次状态已变化，请刷新后重新核对');
  const content=directoryDialog((readOnly?'签到记录 · ':'取消课次签到处理 · ')+lesson.class_name);
@@ -198,9 +265,11 @@ async function openCancelledLesson(item,readOnly=hasStaffRole('owner')||item.fle
    if(student.expected&&student.status==='missing'){const leave=button('请假',()=>openCancelledLeave(item,student),'secondary');leave.dataset.action='cancelled-leave';leave.dataset.studentId=student.student_id;operations.append(leave);}else operations.append(node('span',student.status==='missing'?'无需处理':'已处理，保留记录','hint'));
    row.append(identity,node('td',status+' · v'+student.attendance_revision),node('td',teacherLessonHours(student.balance_units)),node('td',teacherLessonHours(student.charge_units)));
    if(!readOnly)row.append(operations);table.body.append(row);
+   if(student.student_id===focusStudent)focusRow=row;
   }content.append(table.scroll);
  }
  if(!$('device-dialog').open)$('device-dialog').showModal();
+ if(focusStudent)locateEntryStudent(focusRow);
 }
 function openCancelledLeave(item,student){
  const content=directoryDialog('取消课次请假 · '+student.name),form=node('form',undefined,'directory-form');content.append(node('p','学号 '+student.external_ref+' · 当前未签到 v'+student.attendance_revision+' · 原扣课 '+teacherLessonHours(student.charge_units),'hint'));

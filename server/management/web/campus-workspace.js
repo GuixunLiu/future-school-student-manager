@@ -18,6 +18,7 @@ async function ownerStaffDashboard(){
  const heading=campusHeading(readOnly?'身份与操作记录':'管理权限','校区管理员管理绑定校区，绩效审核员可核对全部校区的课时费。');
  const actions=node('div',undefined,'toolbar teacher-actions');
  actions.append(button('返回工作台',dashboard,'secondary'),button('操作记录',ownerAccessAudit,'secondary'));
+ if(ownerManagesOrganization())actions.append(button('校区奖励规则',()=>openRewardRules().catch(showError),'secondary'));
  if(!readOnly)actions.append(button('分配管理权限',()=>openStaffAccess(null,campuses.items)));
  heading.append(actions);
  const section=node('section',undefined,'panel'),list=node('div',undefined,'device-list');
@@ -45,6 +46,8 @@ async function ownerAccessAudit(){
   teacher_account_approved:'开通教师账号',teacher_account_rejected:'退回教师开户申请',payroll_published:'发放工资单',
   workbench_configured:'修改填报设置',workbench_submitted:'提交工作材料',workbench_approved:'审核工作材料',
   workbench_returned:'退回工作材料',workbench_published:'发布 KPI',workbench_renewal_supplemented:'补填续费资料',
+  reward_adjustment_requested:'申请调整奖励',reward_adjustment_withdrawn:'撤回奖励调整',
+  reward_adjustment_approved:'通过奖励调整',reward_adjustment_rejected:'驳回奖励调整',
   enrollment_bonus_confirmed:'确认纳新奖励',enrollment_bonus_excluded:'排除纳新奖励'};
  const heading=campusHeading('操作记录','最近 100 条管理操作。');
  heading.append(button('返回权限管理',ownerStaffDashboard,'secondary'));
@@ -86,11 +89,11 @@ function openStaffAccess(item,campuses){
   }
  }
  role.addEventListener('change',updateCampus);campus.addEventListener('change',updateCampus);updateCampus();
- let name,password;
+ let name;
  if(!item){
-  form.append(node('p','为已有账号分配身份时，保留原密码。创建新管理账号时，请填写姓名。初始密码留空时使用 123456。','hint'));
+  form.append(node('p','为已有账号分配身份时，保留原密码。创建新管理账号时，请填写姓名。新账号将生成 24 小时有效的一次性激活码。','hint'));
   name=field(form,'姓名');name.required=false;name.maxLength=80;
-  password=field(form,'初始密码','password');password.required=false;password.autocomplete='new-password';
+
  }
  const reason=scheduleReason(form,'操作原因','例如：负责北校区日常教务');
  const submit=node('button','保存权限');submit.type='submit';form.append(submit);content.append(form);
@@ -99,12 +102,12 @@ function openStaffAccess(item,campuses){
   event.preventDefault();submit.disabled=true;
   try{
    const selected=extras.filter(choice=>!choice.disabled&&choice.checked).map(choice=>choice.value);
-   await api('/v1/admin/staff-access',{
+   const saved=await api('/v1/admin/staff-access',{
     login:loginField.value.trim(),user_id:item?.id||null,role:role.value||null,
     campus_id:campus.disabled?null:campus.value,display_name:name?.value.trim()||null,
     additional_campus_ids:item||selected.length?selected:null,
-    password:password?.value||null,reason:reason.value.trim()},'PUT');
-   $('device-dialog').close();await ownerStaffDashboard();notify('管理权限已更新');
+    reason:reason.value.trim()},'PUT');
+   $('device-dialog').close();presentActivation(saved);await ownerStaffDashboard();notify('管理权限已更新');
   }catch(error){showError(error);}finally{submit.disabled=false;}
  });
 }
@@ -261,4 +264,61 @@ function openRateDecision(item,action){
    $('device-dialog').close();await courseFeeProposalDashboard();notify('费率申请已处理');
   }catch(error){showError(error);}finally{submit.disabled=false;}
  });
+}
+
+async function openRewardRules(){
+ const endpoint='/v1/owner/reward-rules',session=token;
+ const {items,backups=[]}=await api(endpoint);
+ if(token!==session||!ownerManagesOrganization())return;
+ const content=directoryDialog('校区奖励规则'),form=node('form',undefined,'directory-form');
+ content.append(node('p','按业务日期匹配。已有规则只允许追加未来版本，已登记的奖励不追溯改算。','hint'));
+ const campuses=[...new Map(items.map(row=>[row.campus_id,row.name])).entries()];
+ if(!campuses.length){notify('请先创建校区');return;}
+ const campus=staffSelect(form,'校区',campuses),history=node('div'),start=field(form,'生效日','date');
+ const admission=field(form,'每笔纳新奖励（元）','number'),renewal=field(form,'每笔续费奖励（元）','number'),
+  percent=field(form,'介绍教师比例（%）','number'),hint=node('p',undefined,'hint');
+ for(const input of [admission,renewal])Object.assign(input,{min:'0',max:'1000000',step:'0.01'});
+ Object.assign(percent,{min:'0',max:'100',step:'1'});
+ const backupPanel=node('section'),backupLabel=node('label','备用复核人'),backup=node('select');
+ const saveBackup=button('保存复核人',async()=>{
+  if(!campus.value)return;
+  saveBackup.disabled=true;
+  try{
+   await api(endpoint+'/'+encodeURIComponent(campus.value)+'/backup',{user_id:backup.value||null},'PUT');
+   for(const row of backups)if(row.campus_id===campus.value)row.selected=row.user_id===backup.value;
+   feedback.textContent=backup.value?'已授权，仅限本校区的绩效经办单。':'备用授权已撤销。';
+  }catch(err){feedback.textContent=err.message;}finally{saveBackup.disabled=false;}
+ },'secondary'),feedback=node('p');feedback.setAttribute('role','status');
+ backupLabel.append(backup);backupPanel.append(node('h3','独立复核'),node('p','限本校区管理员代核绩效审核员经办的纳新单。不能自审或审核本人受益的单据。','hint'),backupLabel,saveBackup,feedback);
+ const submit=node('button','保存新版本'),error=node('p');error.setAttribute('role','alert');
+ function preview(){
+  const cents=Math.round(admission.valueAsNumber*100),share=Math.floor(cents*percent.valueAsNumber/100);
+  hint.textContent=Number.isFinite(share)?'介绍教师 '+monthlyReceipt(share)+' · 试听教师 '+monthlyReceipt(cents-share)+' · 续费归跟进老师':'不计奖请明确填写 0 元';
+ }
+ function update(){
+  history.replaceChildren();error.textContent='';feedback.textContent='';
+  backupPanel.hidden=!campus.value;
+  backup.replaceChildren(new Option('不指定',''));
+  for(const row of backups.filter(r=>r.campus_id===campus.value))
+   backup.append(new Option(row.display_name,row.user_id,false,row.selected));
+  const versions=items.filter(r=>r.campus_id===campus.value&&r.starts_on);
+  const latest=versions[0];
+  for(const r of versions)history.append(node('p',r.starts_on+' 起 · 纳新 '+monthlyReceipt(r.enrollment_cents)+'（介绍老师 '+r.referral_percent+'%） · 续费 '+monthlyReceipt(r.renewal_cents)+' · '+(r.display_name||'初始规则')));
+  if(!latest&&campus.value)history.append(node('p','未设置。首次生效日须覆盖该校区最早的待定登记，匹配后会一并处理待定奖励。','hint'));
+  start.value='';admission.value=latest?latest.enrollment_cents/100:'';
+  renewal.value=latest?latest.renewal_cents/100:'';percent.value=latest?.referral_percent??50;preview();
+ }
+ campus.onchange=update;form.oninput=preview;update();
+ form.append(hint,error,submit);content.append(history,form,backupPanel);
+ const dialog=$('device-dialog');if(!dialog.open)dialog.showModal();
+ form.onsubmit=async e=>{
+  e.preventDefault();if(submit.disabled)return;
+  if(!window.confirm(campus.selectedOptions[0].text+' · '+start.value+' 起\n'+hint.textContent+' '+renewal.value+' 元\n确认保存该版本？'))return;
+  submit.disabled=true;
+  try{
+   await api(endpoint,{campus_id:campus.value,starts_on:start.value,enrollment_cents:Math.round(admission.valueAsNumber*100),
+    renewal_cents:Math.round(renewal.valueAsNumber*100),referral_percent:percent.valueAsNumber});
+   dialog.close();notify('新规则已保存');
+  }catch(err){error.textContent=err.message;}finally{submit.disabled=false;}
+ };
 }

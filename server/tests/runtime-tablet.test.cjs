@@ -96,6 +96,10 @@ test('tablet kiosk refreshes its count from synced website attendance without re
  assert.equal(synced.ok,true,synced.code);
  assert.equal(count.textContent,'2');
  assert.match(context.renderClassSpaceKiosk(),/classSpaceKioskAttendanceCount">2</);
+ assert.match(context.renderClassSpaceKiosk(),/今日服务器已确认 2 人次/);
+ assert.match(context.renderClassSpaceKiosk(),/上次同步/);
+ context.navigator={onLine:false};
+ assert.match(context.renderClassSpaceKiosk(),/当前离线/);
  const saved=store.snapshot();
  assert.equal(saved.attendance.length,0);
  assert.equal(saved.managementSync.queue.length,0);

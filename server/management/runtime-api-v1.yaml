@@ -174,14 +174,38 @@ paths:
             schema:
               type: object
               additionalProperties: false
-              required: [organization, login, password]
+              required: [login, password]
               properties:
                 organization: { type: string, maxLength: 80 }
                 login: { type: string, maxLength: 80 }
-                password: { type: string, format: password, maxLength: 200 }
+                password: { type: string, format: password, minLength: 1, writeOnly: true }
       responses:
         '200': { $ref: '#/components/responses/Object' }
         '401': { $ref: '#/components/responses/Error' }
+        '429': { $ref: '#/components/responses/Error' }
+  /v1/auth/activate:
+    post:
+      operationId: activateRuntimeAccount
+      security: []
+      description: 激活码仅可使用一次，重发后旧码立即失效。成功后撤销旧会话，返回新会话。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [login, password, new_password]
+              properties:
+                organization: { type: string, minLength: 3, maxLength: 64 }
+                login: { type: string }
+                password: { type: string, minLength: 1, writeOnly: true, description: 仅填一次性激活码 }
+                new_password: { type: string, minLength: 1, maxLength: 1024, writeOnly: true }
+      responses:
+        '200': { $ref: '#/components/responses/Object' }
+        '401': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+        '429': { $ref: '#/components/responses/Error' }
   /v1/auth/logout:
     post:
       operationId: logout
@@ -351,6 +375,77 @@ paths:
         '200': { $ref: '#/components/responses/Object' }
         '403': { $ref: '#/components/responses/Error' }
         '404': { $ref: '#/components/responses/Error' }
+  /v1/teacher/lessons/{lessonId}/students/{studentId}/temporary-transfer-options:
+    get:
+      tags: [teacher]
+      operationId: teacherTemporaryTransferOptions
+      description: |
+        目标课次返回 transfer_capacity（空值不限）、expected_count（含普通请假，不含调出）、
+        remaining_seats（空值不限，0 表示已满）、time_conflict 和 selection_key。已满时不提供选择凭证。
+      parameters:
+        - { $ref: '#/components/parameters/LessonId' }
+        - { $ref: '#/components/parameters/StudentId' }
+        - { name: date, in: query, required: true, schema: { type: string, format: date } }
+      responses:
+        '200': { $ref: '#/components/responses/Object' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+  /v1/teacher/lessons/{lessonId}/students/{studentId}/temporary-transfer:
+    post:
+      tags: [teacher]
+      operationId: teacherTemporaryTransfer
+      description: 提交时重新检查名额。满班返回 409 transfer_capacity_full，保留原去向。改调时传 replace_target_id。
+      parameters:
+        - { $ref: '#/components/parameters/LessonId' }
+        - { $ref: '#/components/parameters/StudentId' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [command_ref, target_lesson_id, selection_key]
+              properties:
+                command_ref: { $ref: '#/components/schemas/EventRef' }
+                target_lesson_id: { type: string, minLength: 1, maxLength: 200 }
+                selection_key: { type: string, minLength: 1, maxLength: 100 }
+                replace_target_id: { type: string, minLength: 1, maxLength: 200 }
+      responses:
+        '201': { $ref: '#/components/responses/Object' }
+        '200': { $ref: '#/components/responses/Object' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+  /v1/teacher/lessons/{lessonId}/students/{studentId}/temporary-transfer/undo:
+    post:
+      tags: [teacher]
+      operationId: teacherUndoTemporaryTransfer
+      description: 撤回时复核原课次名额。原课已满返回 409 transfer_capacity_full，保留当前去向。
+      parameters:
+        - { $ref: '#/components/parameters/LessonId' }
+        - { $ref: '#/components/parameters/StudentId' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [command_ref, expected_target_id, expected_revision]
+              properties:
+                command_ref: { $ref: '#/components/schemas/EventRef' }
+                expected_target_id: { type: string, minLength: 1, maxLength: 200 }
+                expected_revision: { type: integer, minimum: 0 }
+      responses:
+        '200': { $ref: '#/components/responses/Object' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
   /v1/teacher/lessons/{lessonId}/face-checkin:
     post:
       tags: [teacher]
@@ -623,7 +718,7 @@ paths:
     post:
       tags: [admin]
       operationId: adminCreateAccount
-      description: 已实现。管理员创建启用中的纯教师账号，登录名使用3至64位小写字母、数字、点、下划线或连字符，初始密码15至128位。用户、教师角色、独立密码哈希、资料版本0和审计在同一事务保存；首次201、安全重复200。接口、回执和审计不返回或记录明文密码，新账号不自动获得班级权限。
+      description: 创建待激活教师账号，不能代设密码。首次响应包含仅展示一次的 activation_code 和 24 小时有效期 activation_expires_at。重复请求不返回激活码。
       requestBody:
         required: true
         content:
@@ -631,11 +726,11 @@ paths:
             schema:
               type: object
               additionalProperties: false
-              required: [login, display_name, password, reason, command_ref]
+              required: [login, display_name, reason, command_ref]
               properties:
                 login: { type: string, minLength: 3, maxLength: 64, pattern: '^[a-z0-9][a-z0-9_.-]{2,63}$' }
                 display_name: { type: string, minLength: 1, maxLength: 80 }
-                password: { type: string, minLength: 15, maxLength: 128, writeOnly: true }
+                campus_id: { type: string, minLength: 1, maxLength: 80 }
                 reason: { type: string, minLength: 1, maxLength: 200 }
                 command_ref: { $ref: '#/components/schemas/EventRef' }
       responses:
@@ -674,7 +769,7 @@ paths:
     put:
       tags: [admin]
       operationId: adminResetAccountPassword
-      description: 已实现。仅管理员可重置纯教师账号密码，必须提交最新资料版本、原因和固定操作编号。保存新的独立加盐密码哈希并撤销全部现有网页会话；接口、回执和审计不返回或记录明文密码。不修改账号状态、任课关系、历史签到或课时账本；重复请求在版本检查前返回原回执。
+      description: 在账号权限范围内重置他人登录。须复验经办人自己的密码，5 分钟内失败 5 次后暂停验证 5 分钟。成功撤销目标账号全部网页会话，旧码作废，首次响应返回一次性激活码。重试不返回激活码。
       parameters:
         - { name: userId, in: path, required: true, schema: { type: string } }
       requestBody:
@@ -684,13 +779,14 @@ paths:
             schema:
               type: object
               additionalProperties: false
-              required: [password, expected_version, reason, command_ref]
+              required: [operator_password, expected_version, reason, command_ref]
               properties:
-                password: { type: string, minLength: 15, maxLength: 128, writeOnly: true }
+                operator_password: { type: string, minLength: 1, maxLength: 1024, writeOnly: true }
                 expected_version: { type: integer, minimum: 0 }
                 reason: { type: string, minLength: 1, maxLength: 200 }
                 command_ref: { $ref: '#/components/schemas/EventRef' }
       responses:
+        '429': { $ref: '#/components/responses/Error' }
         '200': { $ref: '#/components/responses/Object' }
         '403': { $ref: '#/components/responses/Error' }
         '404': { $ref: '#/components/responses/Error' }
@@ -951,7 +1047,7 @@ paths:
     get:
       tags: [admin]
       operationId: adminClasses
-      description: 已实现。返回班级资料版本、在读和总人数以及按相同顺序排列的任课教师编号和姓名。
+      description: 返回班级资料版本、临时调入后每节应到人数上限 transfer_capacity、在读和总人数以及按相同顺序排列的任课教师编号和姓名。handover 为 null 或交接预约，含申请编号、交出和接手老师姓名、生效时间、状态和阻塞原因。
       responses:
         '200': { $ref: '#/components/responses/Object' }
         '403': { $ref: '#/components/responses/Error' }
@@ -968,6 +1064,7 @@ paths:
               additionalProperties: false
               required: [name, course_id, reason, command_ref]
               properties:
+                transfer_capacity: { type: [integer, 'null'], minimum: 1, maximum: 2147483647, description: 临时调入后每节课应到人数上限，默认不限。不限制正式入班。 }
                 name: { type: string, minLength: 1, maxLength: 80 }
                 course_id: { type: string, minLength: 1, maxLength: 80 }
                 campus_id: { type: string, minLength: 1, maxLength: 80 }
@@ -1011,6 +1108,7 @@ paths:
               additionalProperties: false
               required: [name, course_id, expected_version, reason, command_ref]
               properties:
+                transfer_capacity: { type: [integer, 'null'], minimum: 1, maximum: 2147483647, description: 省略沿用原值，空值取消限制。已有名单不变。 }
                 name: { type: string, minLength: 1, maxLength: 80 }
                 course_id: { type: string, minLength: 1, maxLength: 80 }
                 expected_version: { type: integer, minimum: 0 }
@@ -1020,6 +1118,109 @@ paths:
         '200': { $ref: '#/components/responses/Object' }
         '403': { $ref: '#/components/responses/Error' }
         '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+  /v1/admin/classes/{classId}/handover/preview:
+    post:
+      tags: [admin]
+      operationId: previewClassHandover
+      description: 校区管理员预览一位老师的长期交接，返回预览标识、受影响模板、逐节保留原因及冲突。
+      parameters:
+        - { $ref: '#/components/parameters/ClassId' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [outgoing_id, incoming_id, effective_date, expected_version]
+              properties:
+                outgoing_id: { type: string, minLength: 1, maxLength: 80 }
+                incoming_id: { type: string, minLength: 1, maxLength: 80 }
+                effective_date: { type: string, format: date }
+                expected_version: { type: integer, minimum: 0 }
+      responses:
+        '200': { $ref: '#/components/responses/Object' }
+        '403': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+  /v1/admin/classes/{classId}/handover:
+    put:
+      tags: [admin]
+      operationId: submitClassHandover
+      description: 复核预览后按北京时间生效，到期重新核对冲突并保留例外课次。
+      parameters:
+        - { $ref: '#/components/parameters/ClassId' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [outgoing_id, incoming_id, effective_date, expected_version, preview_key, reason, command_ref]
+              properties:
+                outgoing_id: { type: string, minLength: 1, maxLength: 80 }
+                incoming_id: { type: string, minLength: 1, maxLength: 80 }
+                effective_date: { type: string, format: date }
+                expected_version: { type: integer, minimum: 0 }
+                preview_key: { type: string, minLength: 64, maxLength: 64 }
+                reason: { type: string, minLength: 1, maxLength: 200 }
+                command_ref: { type: string, minLength: 1, maxLength: 80 }
+      responses:
+        '200': { $ref: '#/components/responses/Object' }
+        '403': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+  /v1/admin/classes/{classId}/handover/cancel:
+    post:
+      tags: [admin]
+      operationId: cancelClassHandover
+      description: 撤销未生效或已阻塞的交接预约。
+      parameters:
+        - { $ref: '#/components/parameters/ClassId' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [handover_id, reason, command_ref]
+              properties:
+                handover_id: { type: string, minLength: 1, maxLength: 80 }
+                reason: { type: string, minLength: 1, maxLength: 200 }
+                command_ref: { type: string, minLength: 1, maxLength: 80 }
+      responses:
+        '200': { $ref: '#/components/responses/Object' }
+        '403': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+  /v1/admin/lessons/{lessonId}/substitute-fee:
+    put:
+      tags: [admin]
+      operationId: setSubstituteFee
+      description: 老板确认本节代课人的每人费率，单位分。传 null 恢复课程规则。
+      parameters:
+        - { $ref: '#/components/parameters/LessonId' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [teacher_id, expected_version, rate_cents, reason, command_ref]
+              properties:
+                teacher_id: { type: string, minLength: 1, maxLength: 80 }
+                expected_version: { type: integer, minimum: 0 }
+                rate_cents: { type: [integer, 'null'], minimum: 0, maximum: 100000000 }
+                reason: { type: string, minLength: 1, maxLength: 200 }
+                command_ref: { type: string, minLength: 1, maxLength: 80 }
+      responses:
+        '200': { $ref: '#/components/responses/Object' }
+        '403': { $ref: '#/components/responses/Error' }
         '409': { $ref: '#/components/responses/Error' }
         '422': { $ref: '#/components/responses/Error' }
   /v1/admin/classes/{classId}/teacher:
@@ -1176,12 +1377,136 @@ paths:
     get:
       tags: [admin]
       operationId: adminMonthlyReport
-      description: 已实现。按业务发生时间和北京时间自然月汇总独立招新、续费记录；续费人数按学生去重，笔数、课时和整数分实收金额按事件汇总，明细保留课程、实收金额与成交单价快照。不从期初、签到或调账反推；明细每类最多返回前 1000 条，汇总不受明细上限影响。
+      description: 按北京时间业务月份统计。续费人数按学生去重，笔数、课时和实收金额按事件汇总。默认每类明细最多 1000 条，紧凑模式每类取前 20 条，汇总覆盖整月。实时明细可使用分页接口继续查询。
       parameters:
+        - { name: compact, in: query, schema: { type: boolean, default: false } }
         - { name: month, in: query, required: false, schema: { type: string, pattern: '^[0-9]{4}-[0-9]{2}$' }, description: 北京时间自然月；缺省为服务器当前月 }
       responses:
         '200': { $ref: '#/components/responses/Object' }
         '403': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+  /v1/admin/reports/monthly/details:
+    post:
+      tags: [admin]
+      operationId: adminMonthlyDetails
+      description: 只读。按登录身份和校区对整月实时明细先筛选再分页。每页 20 笔，页码失效时回到第一页。返回 month、kind、page、total 和 items。历史快照不使用此接口。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [month, kind]
+              additionalProperties: false
+              properties:
+                month: { type: string, pattern: '^[0-9]{4}-[0-9]{2}$' }
+                kind: { type: string, enum: [enrollment, renewal] }
+                page: { type: integer, minimum: 1, maximum: 100000000, default: 1 }
+                order: { type: string, enum: ['', date, name, amount], default: '' }
+                query: { type: string, maxLength: 120 }
+                missing: { type: boolean, default: false, description: 仅适用于纳新。筛出未登记实收的记录，排除已填零元的记录。 }
+      responses:
+        '200': { $ref: '#/components/responses/Object' }
+        '403': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+  /v1/workbench/rewards/{kind}/{receipt_id}/adjustment:
+    parameters:
+      - { name: kind, in: path, required: true, schema: { type: string, enum: [enrollment, renewal] } }
+      - { name: receipt_id, in: path, required: true, schema: { type: string } }
+    put:
+      operationId: adjustReward
+      description: |
+        原登记人可申请调整已计奖且未发薪的正式单据，亦可撤回。复核人与登记人、受益人须分离。
+        按金额分提交当前值和申请后的总额，0 表示取消该笔奖励。复核时不能更改申请金额。
+        使用看板 adjustment.month、adjustment.revision 和当前奖励核对。发生冲突请重新查询。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [action, month, expected_revision, expected_cents, proposed_cents, reason]
+              additionalProperties: false
+              properties:
+                action: { type: string, enum: [requested, approved, rejected, withdrawn] }
+                month: { type: string, pattern: '^[0-9]{4}-(0[1-9]|1[0-2])$' }
+                expected_revision: { type: integer, minimum: 0, maximum: 2147483646 }
+                expected_cents: { type: integer, minimum: 0, maximum: 100000000 }
+                proposed_cents: { type: integer, minimum: 0, maximum: 100000000 }
+                reason: { type: string, minLength: 1, maxLength: 400 }
+      responses:
+        '200': { $ref: '#/components/responses/Object' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+  /v1/workbench/enrollment/{enrollment_id}/bonus:
+    parameters:
+      - { name: enrollment_id, in: path, required: true, schema: { type: string } }
+    put:
+      operationId: decideEnrollmentBonus
+      description: |
+        独立复核人可确认计奖、不计奖或退回。历史补录不能退回。
+        原登记人停用或失去本校办理权限时，退回单据由本校区管理员接手补充，排除受益人和曾退回本单的人。
+        明细由 can_supplement 指示当前可操作性，needs_handoff 和 missing_delegate 分别表示需接手和无合格接手人。
+        补充记录 delegated 表示接手操作。补充人不得复核该笔奖励及其后续调整。
+        退回和补充均保留 pending 并递增 review_revision。提交时传入上次读取的版本。
+        确认计奖须传奖励总额（分）。其他动作须填写说明。已发工资不可更改。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [action]
+              additionalProperties: false
+              properties:
+                action: { type: string, enum: [confirmed, excluded, returned, supplemented] }
+                expected_revision: { type: integer, minimum: 0, maximum: 2147483647, default: 0 }
+                expected_cents: { type: [integer, 'null'], minimum: 1, maximum: 100000000 }
+                note: { type: string, maxLength: 400 }
+      responses:
+        '200': { $ref: '#/components/responses/Object' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+  /v1/workbench/enrollment/{enrollment_id}/payment:
+    parameters:
+      - { name: enrollment_id, in: path, required: true, schema: { type: string } }
+    put:
+      operationId: fillEnrollmentPayment
+      description: 校区管理员或绩效审核员仅补录原单实收。同一操作编号和内容可安全重试。已有实收不可覆盖。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/EnrollmentPayment' }
+      responses:
+        '200': { $ref: '#/components/responses/Object' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+  /v1/workbench/enrollment/{enrollment_id}/payment/check:
+    parameters:
+      - { name: enrollment_id, in: path, required: true, schema: { type: string } }
+    post:
+      operationId: checkEnrollmentPayment
+      description: 只读。用原操作编号及完整提交内容查询当前经办人的补录结果，返回 found 和 receipt。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - { $ref: '#/components/schemas/EnrollmentPayment' }
+                - { type: object, required: [command_ref] }
+      responses:
+        '200': { $ref: '#/components/responses/Object' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
         '422': { $ref: '#/components/responses/Error' }
   /v1/admin/report-runs:
     get:
@@ -1317,6 +1642,15 @@ components:
     ScheduleId: { name: scheduleId, in: path, required: true, schema: { type: string, minLength: 1, maxLength: 80 } }
     WeekStart: { name: week_start, in: query, required: true, schema: { type: string, format: date }, description: 北京时间周一 }
   schemas:
+    EnrollmentPayment:
+      type: object
+      additionalProperties: false
+      required: [amount_cents, note]
+      properties:
+        command_ref: { type: string, minLength: 1, maxLength: 80 }
+        amount_cents: { type: integer, minimum: 0, maximum: 1000000000 }
+        paid_on: { type: string, format: date }
+        note: { type: string, minLength: 1, maxLength: 200 }
     EventRef: { type: string, minLength: 1, maxLength: 80 }
     ScheduleTemplateUpdate:
       type: object

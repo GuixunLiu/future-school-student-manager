@@ -92,9 +92,9 @@ class PermissionAlignmentChecks:
         for login, role, campus in (('north-admin', 'campus_admin', north),
                                     ('south-admin', 'campus_admin', south),
                                     ('fee-reviewer', 'performance_reviewer', None)):
-            self.store.set_staff_access(ADMIN, dict(login=login, role=role, campus_id=campus,
-                display_name=login, password=PASSWORD, reason='虚构角色分配'))
-            tokens.append(self.store.login('', login, PASSWORD, login)['access_token'])
+            created = self.store.set_staff_access(ADMIN, dict(login=login, role=role, campus_id=campus,
+                display_name=login, reason='虚构角色分配'))
+            tokens.append(self.store.login('', login, created['activation_code'], login, activation_password=PASSWORD)['access_token'])
         return north, south, *tokens
 
     def test_campus_class_list_names_include_assigned_cross_campus_teachers(self):
@@ -168,7 +168,7 @@ class PermissionAlignmentChecks:
 
     def test_permission_campus_account_changes_cannot_take_over_privileged_or_other_campus_users(self):
         north, south, admin, other, reviewer = self.permission_fixture()
-        data = self.account_password_data(expected_version=0)
+        data = self.account_password_data(expected_version=0,operator_password=PASSWORD)
         self.assert_problem(403, 'admin_required', self.store.admin_reset_account_password, admin, 'teacher-b', data)
         self.assert_problem(403, 'admin_required', self.store.admin_reset_account_password, admin, 'teacher-a', data)
         self.assertTrue(self.store.admin_reset_account_password(ADMIN, 'teacher-a', data)['password_changed'])
@@ -241,7 +241,7 @@ class PermissionAlignmentChecks:
         denied = client.put('/v1/teacher/students/student-a/balance', json=dict(data,class_id='class-a'),
                             headers={'Authorization':'Bearer '+TEACHER})
         self.assertEqual(403, denied.status_code)
-        self.assertEqual('teacher_roster_closed', denied.json()['error']['code'])
+        self.assertEqual('teacher_balance_closed', denied.json()['error']['code'])
         self.assertEqual(403, client.put('/v1/owner/students/student-a/balance', json=data,
                          headers={'Authorization':'Bearer '+TEACHER}).status_code)
         created = client.post('/v1/admin/students/student-a/balance-request', json=data,

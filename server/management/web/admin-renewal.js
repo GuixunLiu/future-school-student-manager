@@ -26,6 +26,7 @@ function renewalReceiptPanel(receipt,reviewerCampusId,workbenchDate){
   node('p',receipt.student_name+' · '+receipt.course_name),
   node('p',registrationHours(receipt.units_added,receipt.gifted_units)),
   node('p','实收 '+teachingFeeMoney(receipt.amount_cents)+' · 剩余 '+teacherLessonHours(receipt.balance_units)),
+  node('p','收款日期 '+(receipt.paid_on||'未记录')+' · 凭证 '+receipt.source_ref),
   node('p','业务日期 '+day+'，计入 '+registrationMonthLabel(month)+' 月报。'),
   button('查看'+registrationMonthLabel(month)+'月报',()=>goWorkbenchSection(reviewer?'registration-month':'monthly',{
    action:reviewer?()=>workbenchEnrollment(day,true,{campusId:receipt.campus_id||reviewerCampusId}):()=>adminMonthlyReport(month),
@@ -73,7 +74,7 @@ function openAdminRenewal(studentId,reviewerCampusId,workbenchDate){
  if(student.balance_units==null)throw Error('期初课时待核对，请先由管理员核实余额');
  const courses=renewalCourses(student),content=directoryDialog('为学生办理续费');
  const summary=node('div',undefined,'renewal-form-summary');summary.append(node('strong',student.name+' · '+(student.external_ref||'无学号')),node('p',(student.class_names||[]).join('、')+' · 页面余额 '+teacherLessonHours(student.balance_units)),node('p','最终入账以服务器锁定的最新余额为准；历史续费单价不受以后调价影响。'));content.append(summary);
- const form=node('form',undefined,'workbench-grouped-form'),courseLabel=node('label','续费课程'),course=node('select');course.required=true;course.setAttribute('aria-label','续费课程');for(const item of courses){const option=node('option',item.name);option.value=item.id;course.append(option);}courseLabel.append(course);form.append(courseLabel);
+ const form=node('form',undefined,'workbench-grouped-form'),courseLabel=node('label','续费课程'),course=node('select');course.required=true;course.setAttribute('aria-label','续费课程');if(courses.length>1)course.append(new Option('请选择续费课程',''));for(const item of courses){const option=node('option',item.name);option.value=item.id;course.append(option);}courseLabel.append(course);form.append(courseLabel);
  const campusLabel=node('label','收费校区'),campus=node('select');campusLabel.append(campus);form.append(campusLabel);
  function updateCampus(){
   const eligible=adminClasses.filter(row=>(student.class_ids||[]).includes(row.id)&&row.course_id===course.value),options=new Map();
@@ -88,7 +89,7 @@ function openAdminRenewal(studentId,reviewerCampusId,workbenchDate){
  const followupLabel=node('label','跟进老师'),followup=node('select');
  followup.setAttribute('aria-label','跟进老师');
  followupLabel.append(followup);form.append(followupLabel);
- const followupHint=node('p','实收续费每笔奖励跟进老师 50 元。','hint');form.append(followupHint);
+ const followupHint=node('p','跟进老师按收费校区和业务日期适用的规则计奖。','hint');form.append(followupHint);
  const occurred=field(form,'业务发生时间（北京时间）','datetime-local');occurred.value=chinaDateTimeLocal();
  const reportMonth=node('p',undefined,'hint');reportMonth.setAttribute('role','status');
  function showReportMonth(){
@@ -96,24 +97,56 @@ function openAdminRenewal(studentId,reviewerCampusId,workbenchDate){
   reportMonth.textContent=month?'本笔计入 '+registrationMonthLabel(month)+' 月报。':'';
  }
  showReportMonth();
+ const paymentDay=receiptDate(form,occurred);
  const source=field(form,'业务来源编号');source.maxLength=100;source.placeholder='例如：收费单据或业务流水编号';
  const reasonLabel=node('label','续费说明'),reason=node('textarea');reason.className='renewal-reason';reason.required=true;reason.maxLength=200;reason.value='续费课时入账';reasonLabel.append(reason);form.append(reasonLabel);
  const confirmation=node('label',undefined,'check renewal-confirmation'),check=node('input');check.type='checkbox';check.required=true;confirmation.append(check,node('span','已核对学生、课程、购买与赠送课时、实收金额、成交单价和业务来源编号'));form.append(confirmation);
- const confirmationHint=node('p','确认后将增加学生共用课时余额，并永久保存本笔课程、实收金额与成交单价快照；本环境不会真正发送微信。','hint');
+ const confirmationHint=node('p','确认后增加学生课时，保存本笔收款和课程信息。','hint');
  const submit=node('button','确认续费并入账'),errorMessage=node('p',undefined,'workbench-inline-error');
  errorMessage.setAttribute('role','alert');submit.type='submit';submit.disabled=!courses.length;
  function group(title,...fields){const section=node('fieldset');section.append(node('legend',title),...fields);return section;}
  form.append(group('课程与金额',courseLabel,campusLabel,credits.paid.closest('label'),credits.gift.closest('label'),credits.summary,
   price.closest('label'),amount.closest('label')),
-  group('经办信息',followupLabel,followupHint,occurred.closest('label'),reportMonth,source.closest('label'),reasonLabel),
-  confirmation,confirmationHint,errorMessage,submit);content.append(form);
- let previousPayload='',commandRef='',amountTouched=false;
+  group('经办信息',followupLabel,followupHint,occurred.closest('label'),paymentDay.closest('label'),reportMonth,source.closest('label'),reasonLabel),
+  confirmation,confirmationHint,errorMessage);
+ const footer=node('div',undefined,'renewal-submit-bar');footer.append(submit);form.append(footer);
+ content.append(form);
+ attachFormIssues(form);
+ const write=registrationWriter(form,'/v1/admin/renewals');
+ let amountTouched=false;
+ const review=node('p',undefined,'hint renewal-confirmation');confirmation.before(review);
+ function previewPayment(event){
+  if(event.target===check)return;
+  check.checked=false;
+  const {purchased,gifted,total}=credits.read();
+  review.textContent=[student.name,course.selectedOptions[0]?.text,campus.selectedOptions[0]?.text,occurred.value.slice(0,10),
+   '购买 '+credits.paid.value+' + 赠送 '+credits.gift.value,
+   Number.isSafeInteger(total)?'余额 '+teacherLessonHours(student.balance_units)+' → '+teacherLessonHours(student.balance_units+total):'请核对课时',
+   amount.value?'实收 '+amount.value+' 元':'待填写实收','收款 '+paymentDay.value,source.value,amount.valueAsNumber>0?followup.selectedOptions[0]?.text:'无跟进奖励'].filter(Boolean).join(' · ');
+ }
+ for(const type of ['input','change'])form.addEventListener(type,previewPayment);
  function selectedCourse(){return courses.find(item=>item.id===course.value);}
  function defaultPrice(){const item=selectedCourse();price.value=item?(item.unit_price_cents/100).toFixed(2):'';if(!amountTouched)defaultAmount();}
  function updateFollowup(){followup.required=amount.valueAsNumber>0;followup.disabled=!followup.required;}
- function listFollowupTeachers(){
-  const chosen=followup.value;
-  const teachers=renewalTeachers.filter(teacher=>!campus.value||teacher.campus_id===campus.value);
+ let teacherRequest=0;
+ async function listFollowupTeachers(){
+  const request=++teacherRequest,chosen=followup.value,selected=campus.value;
+  let options=renewalTeachers;
+  if(selected&&!hasStaffRole('performance_reviewer')){
+   followup.replaceChildren(new Option('正在加载跟进老师…',''));
+   try{
+    const data=await api('/v1/admin/teachers?campus_id='+encodeURIComponent(selected));
+    if(request!==teacherRequest||!form.isConnected)return;
+    options=data.items||[];
+   }catch(error){
+    if(request!==teacherRequest||!form.isConnected)return;
+    followup.replaceChildren(new Option('加载失败，请重试',''));
+    followupHint.replaceChildren(node('span',error.message),button('重试加载跟进老师',listFollowupTeachers,'secondary'));
+    return;
+   }
+  }
+  const teachers=options.filter(teacher=>!selected||teacher.campus_id===selected);
+  followupHint.textContent=teachers.length?'可选择本校区及长期在本校区任教的老师。奖励按收费校区和业务日期核算。':'当前没有可选的跟进老师，请核对收费校区及任课关系。';
   followup.replaceChildren(new Option('请选择跟进老师',''));
   for(const teacher of teachers){
    const duplicated=teachers.some(other=>other.id!==teacher.id&&other.display_name===teacher.display_name);
@@ -121,13 +154,19 @@ function openAdminRenewal(studentId,reviewerCampusId,workbenchDate){
   }
   if(teachers.some(teacher=>teacher.id===chosen))followup.value=chosen;
  }
- function defaultAmount(){const paid=lessonHours(credits.read().purchased),unitPrice=Number(price.value);if(Number.isFinite(paid)&&paid>=0&&Number.isFinite(unitPrice))amount.value=(paid*unitPrice).toFixed(2);updateFollowup();}
- course.addEventListener('change',()=>{defaultPrice();listFollowupTeachers();});
- campus.addEventListener('change',listFollowupTeachers);
+ function defaultAmount(){if(!selectedCourse()||!price.value){amount.value='';updateFollowup();return;}const paid=lessonHours(credits.read().purchased),unitPrice=Number(price.value);if(Number.isFinite(paid)&&paid>=0&&Number.isFinite(unitPrice))amount.value=(paid*unitPrice).toFixed(2);updateFollowup();}
+ course.addEventListener('change',()=>{amountTouched=false;amount.setCustomValidity('');price.setCustomValidity('');defaultPrice();listFollowupTeachers().catch(error=>showError(error));});
+ campus.addEventListener('change',()=>{listFollowupTeachers().catch(error=>showError(error));});
  credits.paid.addEventListener('input',()=>{amount.setCustomValidity('');if(!amountTouched)defaultAmount();});
  price.addEventListener('input',()=>{price.setCustomValidity('');if(!amountTouched)defaultAmount();});
  amount.addEventListener('input',()=>{amountTouched=true;amount.setCustomValidity('');updateFollowup();});
- defaultPrice();listFollowupTeachers();updateFollowup();
+ defaultPrice();listFollowupTeachers().catch(error=>showError(error));updateFollowup();
+ previewRegistrationReward(confirmation,reviewerCampusId,occurred,rule=>{
+  if(!rule.renewal_cents)return '本校区不计续费奖励';
+  if(!amount.value)return '请填写实收金额';
+  if(amount.valueAsNumber===0)return '零元续费不计奖';
+  return '跟进 '+(followup.value?followup.selectedOptions[0].text:'待选')+' '+teachingFeeMoney(rule.renewal_cents);
+ });
  form.addEventListener('submit',async event=>{
   event.preventDefault();if(submit.disabled)return;errorMessage.textContent='';
   const {purchased,gifted,total:added}=credits.read();
@@ -138,16 +177,17 @@ function openAdminRenewal(studentId,reviewerCampusId,workbenchDate){
   if(!/^\d+(?:\.\d{1,2})?$/.test(amount.value)||!Number.isSafeInteger(amountCents)||amountCents<0||amountCents>100000000){amount.setCustomValidity('实收金额须为 0 至 1000000 元，最多两位小数');amount.reportValidity();return;}amount.setCustomValidity('');
   if(purchased===0&&amountCents>0){amount.setCustomValidity('全部为赠送课时时，实收金额应为 0 元');amount.reportValidity();return;}
   if(!/^\d+(?:\.\d{1,2})?$/.test(price.value)||!Number.isSafeInteger(priceCents)||priceCents<0||priceCents>100000000){price.setCustomValidity('成交单价须为 0 至 1000000 元，最多两位小数');price.reportValidity();return;}price.setCustomValidity('');
-  const payload={student_id:student.id,course_id:course.value,...(campus.value?{campus_id:campus.value}:{}),units_added:added,gifted_units:gifted,amount_cents:amountCents,unit_price_cents:priceCents,occurred_at:occurredAt,source_ref:source.value.trim(),reason:reason.value.trim(),command_ref:''};
+  const payload={paid_on:paymentDay.value,student_id:student.id,course_id:course.value,...(campus.value?{campus_id:campus.value}:{}),units_added:added,gifted_units:gifted,amount_cents:amountCents,unit_price_cents:priceCents,occurred_at:occurredAt,source_ref:source.value.trim(),reason:reason.value.trim(),command_ref:''};
   if(reviewerCampusId)payload.campus_id=reviewerCampusId;
   if(amountCents>0)payload.followup_teacher_id=followup.value;
   if(!payload.course_id){course.setCustomValidity('学生当前没有可续费课程');course.reportValidity();return;}course.setCustomValidity('');
   if(!payload.source_ref){source.setCustomValidity('请填写业务来源编号');source.reportValidity();return;}source.setCustomValidity('');if(!payload.reason){reason.setCustomValidity('请填写续费说明');reason.reportValidity();return;}reason.setCustomValidity('');
-  const serialized=JSON.stringify({...payload,command_ref:undefined});if(serialized!==previousPayload){commandRef=runtimeRequestRef();previousPayload=serialized;}payload.command_ref=commandRef;submit.disabled=true;
+  submit.disabled=true;
   const dialog=$('device-dialog'),close=$('close-dialog'),hold=event=>event.preventDefault();
   dialog.addEventListener('cancel',hold);close.disabled=true;
   try{
-   const result=await api('/v1/admin/renewals',payload);
+   const result=await write(payload);
+   if(!dialog.open||!form.isConnected)return;
    dialog.close();
    const receipt={...result,student_name:student.name,occurred_at:result.occurred_at??occurredAt,units_added:result.units_added??added};
    await adminRenewalDashboard(reviewerCampusId,workbenchDate,receipt).catch(()=>{

@@ -209,7 +209,7 @@ class WechatAttendance:
         pilot = self._pilot()
         with self.connect() as db:
             openid = self._parent_openid(db, session)
-            rows = db.execute('''SELECT b.id,s.name,h.units,roster.classes
+            rows = db.execute('''SELECT b.id,b.attendance_enabled,s.name,h.units,roster.classes
                 FROM parent_student_bindings b
                 JOIN students s ON s.org_id=b.org_id AND s.id=b.student_id
                 JOIN student_class_enrollments m ON m.org_id=b.org_id AND m.student_id=s.id
@@ -244,6 +244,16 @@ class WechatAttendance:
                 ORDER BY created_at DESC,id DESC LIMIT 12''',
                 (self.clock() - APPLICATION_LIFETIME, pilot.org_id, openid)).fetchall()
 
+    def wechat_open_classroom(self, session):
+        pilot = self._pilot()
+        with self.connect() as db:
+            self._parent_openid(db, session)
+            return db.execute('''SELECT p.name AS campus_name,c.name AS class_name
+                FROM classes c JOIN campuses p ON p.org_id=c.org_id AND p.id=c.campus_id
+                WHERE c.org_id=%s AND c.id=%s AND c.archived_at IS NULL
+                AND EXISTS (SELECT 1 FROM teacher_classes t WHERE t.org_id=c.org_id AND t.class_id=c.id)''',
+                (pilot.org_id, pilot.class_id)).fetchone()
+
     def apply_wechat_parent(self, session, data):
         pilot = self._pilot()
         fields = {key: data.get(key, '').strip() for key in APPLICATION_FIELDS}
@@ -267,7 +277,8 @@ class WechatAttendance:
             if recent['total'] >= 5:
                 raise Problem(429, 'wechat_application_limit', '今天已提交多次，请明天再试或联系任课老师')
             classroom = db.execute('''SELECT c.id FROM classes c JOIN campuses p ON p.org_id=c.org_id AND p.id=c.campus_id
-                WHERE c.org_id=%s AND c.id=%s AND c.name=%s AND p.name=%s AND c.archived_at IS NULL''',
+                WHERE c.org_id=%s AND c.id=%s AND c.name=%s AND p.name=%s AND c.archived_at IS NULL
+                AND EXISTS (SELECT 1 FROM teacher_classes t WHERE t.org_id=c.org_id AND t.class_id=c.id)''',
                 (pilot.org_id, pilot.class_id, fields['class_name'], fields['campus_name'])).fetchone()
             if not classroom:
                 raise Problem(422, 'wechat_application_class_invalid', '请核对校区和班级全称，或联系任课老师')
@@ -307,7 +318,15 @@ class WechatAttendance:
                 WHERE a.org_id=%s AND a.org_id=%s AND a.class_id=%s AND a.status='pending' AND a.created_at>%s
                 ORDER BY a.created_at,a.id LIMIT 100''',
                 (actor['id'], actor['org_id'], pilot.org_id, pilot.class_id, self.clock() - APPLICATION_LIFETIME)).fetchall()
-            return {'items': rows}
+            history = db.execute('''SELECT a.class_name,a.student_name,a.status,a.decided_at
+                FROM wechat_parent_applications a
+                JOIN teacher_classes t ON t.org_id=a.org_id AND t.class_id=a.class_id AND t.user_id=%s
+                JOIN classes c ON c.org_id=a.org_id AND c.id=a.class_id AND c.archived_at IS NULL
+                WHERE a.org_id=%s AND a.org_id=%s AND a.class_id=%s AND a.decided_by=%s
+                    AND a.status IN ('approved','declined')
+                ORDER BY a.decided_at DESC,a.id LIMIT 50''',
+                (actor['id'], actor['org_id'], pilot.org_id, pilot.class_id, actor['id'])).fetchall()
+            return {'items': rows, 'history': history}
 
         return self.command(token, 'user', run)
 
@@ -344,6 +363,20 @@ class WechatAttendance:
 
         return self.command(token, 'user', run)
 
+    def set_parent_alerts(self, session, binding_id, enabled):
+        pilot = self._pilot()
+        with self.connect() as db:
+            openid = self._parent_openid(db, session)
+            changed = db.execute('''UPDATE parent_student_bindings SET attendance_enabled=%s
+                WHERE org_id=%s AND id=%s AND openid=%s AND unbound_at IS NULL''',
+                (enabled, pilot.org_id, binding_id, openid))
+            if not changed.rowcount:
+                raise Problem(404, 'binding_missing', '未找到有效绑定，请刷新页面')
+            if not enabled:
+                db.execute("""UPDATE notification_outbox SET status='failed',last_error='attendance_disabled'
+                    WHERE org_id=%s AND binding_id=%s AND kind='attendance' AND status='pending'""",
+                    (pilot.org_id, binding_id))
+
     def unbind_wechat_parent(self, session, binding_id):
         pilot = self._pilot()
         with self.connect() as db:
@@ -366,7 +399,7 @@ class WechatAttendance:
             charged_hours=_hours(fact['charge_units'], self.regular_charge_units),
             remaining_hours=_hours(balance_units, self.regular_charge_units))
         bindings = db.execute('''SELECT id FROM parent_student_bindings WHERE org_id=%s AND student_id=%s
-            AND unbound_at IS NULL AND bound_at<=%s''',(org,student_id,occurred_at)).fetchall()
+            AND attendance_enabled AND unbound_at IS NULL AND bound_at<=%s FOR SHARE''',(org,student_id,occurred_at)).fetchall()
         for binding in bindings:
             db.execute('''INSERT INTO notification_outbox(id,org_id,binding_id,student_id,kind,source_event_id,
                 payload,status,attempts,next_attempt_at,created_at) VALUES(%s,%s,%s,%s,'attendance',%s,%s,'pending',0,%s,%s)
@@ -384,7 +417,7 @@ class WechatAttendance:
             db.execute("UPDATE notification_outbox SET status='sending',attempts=attempts+1 WHERE id=%s", (task['id'],))
         with self.connect() as db:
             record = db.execute('''SELECT b.openid,o.payload FROM notification_outbox o
-                JOIN parent_student_bindings b ON b.org_id=o.org_id AND b.id=o.binding_id AND b.unbound_at IS NULL
+                JOIN parent_student_bindings b ON b.org_id=o.org_id AND b.id=o.binding_id AND b.unbound_at IS NULL AND b.attendance_enabled
                 JOIN attendance_records a ON a.org_id=o.org_id AND a.lesson_id=o.source_event_id
                     AND a.student_id=o.student_id AND a.status='arrived'
                 JOIN lessons l ON l.org_id=a.org_id AND l.id=a.lesson_id AND l.state='scheduled' AND l.class_id=%s

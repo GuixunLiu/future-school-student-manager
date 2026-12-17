@@ -4,16 +4,18 @@ const kpiXlsxType='application/vnd.openxmlformats-officedocument.spreadsheetml.s
 const kpiUploadLimit=1024*1024;
 const kpiPeriodLabel=month=>month.slice(0,4)+' 年 '+Number(month.slice(5))+' 月';
 
-async function kpiRequest(path, body, type){
+async function kpiRequest(path, body, type, reason=''){
  const response=await fetch('/v1/workbench/'+path,{
-  method:body?'PUT':'GET',headers:{...runtimeAuthHeaders(),...(body?{'Content-Type':type}:{})},
+  method:body?'PUT':'GET',headers:{...runtimeAuthHeaders(),...(body?{'Content-Type':type}:{}),...(reason?{'X-KPI-Reason':encodeURIComponent(reason)}:{})},
   cache:'no-store',body
  });
  if(response.ok)return response;
  if(response.status===401){login();throw Error('请重新登录');}
  const result=await response.json().catch(()=>null);
  if(response.status===413)throw Error('文件超过 1 MB，请核对后重新选择');
- throw Error(result?.error?.message||'KPI 文件暂时无法读取，请重试');
+ const error=Error(result?.error?.message||'KPI 文件暂时无法读取，请重试');
+ error.issues=result?.error?.issues;
+ throw error;
 }
 
 function setKpiImage(image,url){
@@ -79,6 +81,13 @@ async function workbenchKpi(date,month){
   nodes.push(section);
  }
  if(data.report){
+  if(data.can_publish&&data.report.history?.length){
+   const log=workSection('发布记录');
+   for(const row of data.report.history){
+    log.append(kpiChanges(row.changes||[],'第 '+row.revision+' 版 · '+kpiTimestamp(row.created_at)+' · '+(row.reason||'发布')));
+   }
+   nodes.push(log);
+  }
   if(data.can_view_personal)nodes.push(kpiPersonalResult(data.personal));
   const {image_scope:scope}=data;
   const title=scope.kind==='school'?'全校教师总表':(scope.name||'本校区')+'教师总表';
@@ -125,6 +134,69 @@ async function workbenchKpi(date,month){
  }
 }
 
+function kpiIssues(issues){
+ const panel=workSection('需要核对的单元格'),list=node('ol',undefined,'kpi-check-list');
+ const search=field(panel,'查找工作表、行列、原值或原因','search');
+ search.required=false;
+ const count=node('p','','hint');count.setAttribute('role','status');
+ const lines=issues.map(issue=>[
+  issue.sheet,'第 '+issue.row+' 行',issue.column,'原值「'+(issue.value||'空')+'」',issue.message
+ ].join(' · '));
+ function filter(){
+  const query=search.value.trim().toLowerCase();
+  const matches=lines.filter(line=>line.toLowerCase().includes(query));
+  list.replaceChildren(...matches.map(line=>node('li',line)));
+  count.textContent='显示 '+matches.length+' / '+lines.length+' 处。请修改原表后重新选择文件。';
+ }
+ search.oninput=filter;filter();panel.append(count,list);
+ return panel;
+}
+
+function kpiChanges(changes,title){
+ const group=node('details',undefined,'kpi-changes');
+ const list=node('ul',undefined,'kpi-check-list');
+ group.append(node('summary',title+' · '+changes.length+' 项'));
+ for(const c of changes){
+  const score=c.kind==='变更'&&c.before===c.after?'总分不变，请核对明细和排名':(c.before??'—')+' → '+(c.after??'—');
+  list.append(node('li',[c.kind,c.campus,c.name,score].join(' · ')));
+ }
+ if(changes.length)group.append(list);
+ return group;
+}
+
+const kpiTimestamp=value=>new Date(value*1000).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false});
+
+function kpiPreview(draft,picture,groups){
+ const panel=workSection('发布前核对');
+ panel.classList.add('kpi-review');
+ const label=node('label','按校区预览'),select=node('select');
+ const scope=node('div'),status=node('p','','hint');
+ status.setAttribute('role','status');
+ select.append(new Option('全校教师 · '+draft.items.length+' 人',''));
+ for(const [id,items] of groups){
+  select.append(new Option(items[0].campus+' · '+items.length+' 人 · 平均分 '+items[0].campus_average,id));
+ }
+ label.append(select);panel.append(label,status,scope);
+ const withoutCampus=draft.items.filter(item=>!item.campus_id);
+ if(withoutCampus.length)panel.prepend(node('p','未分配校区，未计入校区总表 · '+withoutCampus.map(item=>item.name).join('、'),'hint'));
+ if(draft.revision)panel.prepend(kpiChanges(draft.changes,'与上次发布对比（'+kpiTimestamp(draft.previous_at)+'）'));
+ let generation=0;
+ async function show(){
+  const current=++generation,items=groups.get(select.value);
+  const title=items?items[0].campus+'教师':'全校教师';
+  scope.replaceChildren();status.textContent='正在生成预览…';
+  try{
+   const blob=items?await renderKpiTable({...draft,items},title):picture;
+   if(current!==generation||!panel.isConnected)return;
+   const view=kpiImagePanel(title+'总表',title+' KPI 总表');
+   scope.append(view.panel);setKpiImage(view.image,URL.createObjectURL(blob));
+   status.textContent=items?'仅预览该校区，发布将更新全校。':'校区平均分按'+(draft.layout==='detail_and_ranking'?'基本得分':'KPI 分数')+'计算。';
+  }catch(error){if(current===generation)status.textContent=error.message;}
+ }
+ select.onchange=show;
+ return {panel,show};
+}
+
 function kpiPublisher(date,selected){
  const panel=workSection('导入与发布'),form=node('form',undefined,'workbench-form');
  const month=field(form,'考核月份','month');
@@ -169,36 +241,45 @@ function kpiPublisher(date,selected){
    const draft=await response.json(),picture=await renderKpiTable(draft);
    if(!form.isConnected)return;
    feedback.textContent=kpiPeriodLabel(draft.month)+' · '+draft.items.length+' 位教师。';
-   const {panel:picturePanel,image}=kpiImagePanel('发布预览','全校教师 KPI 总表');
-   review.append(picturePanel);setKpiImage(image,URL.createObjectURL(picture));
+   const groups=new Map();
+   for(const item of draft.items){
+    if(!item.campus_id)continue;
+    if(!groups.has(item.campus_id))groups.set(item.campus_id,[]);
+    groups.get(item.campus_id).push(item);
+   }
+   const {panel:picturePanel,show}=kpiPreview(draft,picture,groups);
+   review.append(picturePanel);await show();
+   const reason=draft.revision?field(picturePanel,'订正原因'):null;
+   if(reason){reason.maxLength=200;reason.placeholder='请说明本次替换原因';}
    const publish=button(draft.revision?'替换本月结果':'发布本月结果',async()=>{
     if(pending)return;
+    const explanation=reason?.value.trim();
+    if(reason&&!explanation){
+     reason.value='';reason.focus();reason.reportValidity();return;
+    }
+    if(reason)reason.disabled=true;
     busy(true);publish.disabled=true;
     try{
      feedback.textContent='正在生成各校区总表…';
-     const groups=new Map();
-     for(const item of draft.items){
-      if(!item.campus_id)continue;
-      if(!groups.has(item.campus_id))groups.set(item.campus_id,[]);
-      groups.get(item.campus_id).push(item);
-     }
      for(const [campus,items] of groups){
       const campusImage=await renderKpiTable({...draft,items},items[0].campus+'教师');
       if(!form.isConnected)return;
       await kpiRequest('kpi-campus-image?'+new URLSearchParams({draft:draft.draft_id,campus}),campusImage,'image/jpeg');
      }
-     const saved=await kpiRequest('kpi-publish?'+new URLSearchParams({draft:draft.draft_id}),picture,'image/jpeg');
+     const saved=await kpiRequest('kpi-publish?'+new URLSearchParams({draft:draft.draft_id}),picture,'image/jpeg',explanation);
      const result=await saved.json();
      if(!form.isConnected)return;
      await workbenchKpi(date,result.month);
      notify('KPI 已发布。');
     }catch(error){feedback.textContent=error.message;}
-    finally{busy(false);publish.disabled=false;}
+    finally{busy(false);publish.disabled=false;if(reason)reason.disabled=false;}
    });
    picturePanel.append(node('p',draft.revision?'发布后将替换这一期的个人成绩和各校区总表。':
     '发布后，教师可查看本人成绩以及所属校区的总表图片。','hint'),publish);
-  }catch(error){feedback.textContent=error.message;}
-  finally{busy(false);}
+  }catch(error){
+   feedback.textContent=error.message;
+   if(error.issues?.length)review.replaceChildren(kpiIssues(error.issues));
+  }finally{busy(false);}
  });
  return panel;
 }

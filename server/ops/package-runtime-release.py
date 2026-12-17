@@ -17,7 +17,7 @@ CODE = [
         '__init__', 'fresh_start', 'fresh_start_postgres', 'runtime_api', 'runtime_faces',
         'runtime_main', 'runtime_permissions', 'runtime_balances', 'runtime_release', 'runtime_reports', 'runtime_schema',
         'runtime_service', 'runtime_staff_workflows', 'runtime_workbench', 'runtime_workbench_forms', 'runtime_kpi',
-        'runtime_wechat')),
+        'runtime_wechat', 'runtime_course_accounts', 'runtime_refunds')),
 ]
 WEB = [
     'runtime.html', 'runtime.js', 'runtime.css', 'workspace.css', 'teacher-runtime.js', 'campus-workspace.js',

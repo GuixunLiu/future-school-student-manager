@@ -1,4 +1,6 @@
 """Campus boundaries and the fee review workflow for the unified runtime."""
+import secrets
+
 from psycopg import sql
 from psycopg.types.json import Jsonb
 
@@ -7,7 +9,31 @@ from business.store import Problem, uid
 
 
 MANAGED_STAFF_ROLES = frozenset(('account_admin', 'campus_admin', 'performance_reviewer'))
-DEFAULT_ACCOUNT_PASSWORD = '123456'
+def is_blocked_password(password):
+    return not isinstance(password,str) or not password.strip() or password.strip().casefold() in {
+        '123456','12345678','123456789','password','qwerty','admin','admin123','111111','000000'}
+
+
+def validate_new_password(password):
+    if is_blocked_password(password) or len(password.encode('utf8'))>1024:
+        raise Problem(422,'weak_password','请避开常用密码，选择个人专用密码')
+
+
+def account_secret(password):
+    if password is not None:
+        raise Problem(422,'activation_required','只能生成一次性激活码，请由本人设置密码')
+    code = secrets.token_urlsafe(12)
+    return password_hash(code,enforce_length=False), code
+
+
+def activation_receipt(db, org_id, user_id, now, code):
+    if not code:
+        return {}
+    expiry = now + 86400
+    db.execute('UPDATE users SET password_reset_required=TRUE,legacy_password=FALSE,activation_expires_at=%s WHERE org_id=%s AND id=%s',
+               (expiry,org_id,user_id))
+    return {'activation_code':code,'activation_expires_at':expiry}
+
 
 
 def _lock_staff_roles(db, org_id):
@@ -277,6 +303,7 @@ class CampusPermissions:
             if data.get('user_id') and (not user or user['id'] != data['user_id']):
                 raise Problem(409, 'account_changed', '登录账号已更新，请刷新后重新核对')
             now = self.clock()
+            activation = {}
             if user:
                 current = db.execute('SELECT role FROM organization_staff_access WHERE org_id=%s AND user_id=%s',
                                      (org_id, user['id'])).fetchone()
@@ -299,9 +326,9 @@ class CampusPermissions:
                 user_id = uid()
                 db.execute('''INSERT INTO users(id,org_id,login,display_name,active,created_at,password_reset_required)
                     VALUES(%s,%s,%s,%s,TRUE,%s,FALSE)''', (user_id, org_id, login, display_name, now))
-                password = data.get('password') or DEFAULT_ACCOUNT_PASSWORD
-                db.execute('INSERT INTO user_credentials VALUES(%s,%s,%s,%s)',
-                           (org_id, user_id, password_hash(password, enforce_length=False), now))
+                hashed, code = account_secret(data.get('password'))
+                db.execute('INSERT INTO user_credentials VALUES(%s,%s,%s,%s)', (org_id,user_id,hashed,now))
+                activation = activation_receipt(db,org_id,user_id,now,code)
             if role is None:
                 db.execute('DELETE FROM organization_staff_access WHERE org_id=%s AND user_id=%s', (org_id, user_id))
             else:
@@ -320,10 +347,14 @@ class CampusPermissions:
                     AND NOT EXISTS (SELECT 1 FROM effective_campus_admin_access a
                         WHERE a.org_id=workbench_campus_leads.org_id AND a.user_id=workbench_campus_leads.user_id
                           AND a.campus_id=workbench_campus_leads.campus_id)''', (org_id, user_id))
+                db.execute('''DELETE FROM campus_reward_reviewers WHERE org_id=%s AND user_id=%s
+                    AND NOT EXISTS (SELECT 1 FROM effective_campus_admin_access a
+                        WHERE a.org_id=campus_reward_reviewers.org_id AND a.user_id=campus_reward_reviewers.user_id
+                          AND a.campus_id=campus_reward_reviewers.campus_id)''', (org_id, user_id))
             self._revoke_user_sessions(db, org_id, user_id, now)
             self._audit(db, actor, 'staff_access_set', user_id,
                         {'role': role, 'campus_id': campus_id, 'additional_campus_ids': additional, 'reason': reason}, now)
-            return {'user_id': user_id, 'login': login, 'role': role, 'campus_id': campus_id}
+            return {'user_id': user_id, 'login': login, 'role': role, 'campus_id': campus_id, **activation}
         return self.command(token, 'user', run)
 
     def assign_class_campus(self, token, class_id, data):

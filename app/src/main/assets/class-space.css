@@ -181,3 +181,6 @@ body.kiosk-mode{background:#0165b3;color:#fff}
 }
 .face-checkin-modal .face-checkin-footer { flex-wrap: wrap; gap: 8px; }
 .face-checkin-modal .face-checkin-footer button { min-height: 44px; }
+
+.space-sync-status{min-height:44px;font-size:13px;white-space:normal}
+.space-sync-status[data-refresh-kiosk]{margin-top:6px;padding:6px 20px}

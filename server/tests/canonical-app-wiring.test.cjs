@@ -176,7 +176,7 @@ test('actual kiosk UI reflects real pending and blocked queue counts',()=>{
  vm.runInContext(source,f.c);
  assert.equal(f.run("recordStudentAttendance(1,'手动')").ok,true);let html=f.run('renderClassSpaceKiosk()');
  assert.match(html,/classSpaceKioskAttendanceCount">1</);
- assert.ok(html.includes('待上传 1 条'));assert.ok(html.includes('断网也不会丢失'));assert.equal(f.run('canonicalQueueStatus().pending'),1);assert.equal(f.run('canonicalQueueStatus().blocked'),0);
+ assert.ok(html.includes('待上传 1 条'));assert.ok(html.includes('今日服务器已确认 0 人次'));assert.ok(html.includes('刷新签到'));assert.equal(f.run('canonicalQueueStatus().pending'),1);assert.equal(f.run('canonicalQueueStatus().blocked'),0);
  assert.equal(f.run("ManagementCheckinQueue.block(canonicalGuardedStore(),'checkin:'+String(1).padStart(32,'0'),'lesson_unavailable').ok"),true);
  html=f.run('renderClassSpaceKiosk()');assert.ok(html.includes('待核对 1 条'));assert.ok(html.includes('原记录已保留'));assert.equal(f.run('canonicalQueueStatus().pending'),0);assert.equal(f.run('canonicalQueueStatus().blocked'),1);
 });

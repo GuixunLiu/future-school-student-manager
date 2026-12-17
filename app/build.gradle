@@ -36,8 +36,8 @@ android {
         minSdk 24
         targetSdk 35
         if (android7Compat) {
-            versionCode 98
-            versionName '4.15.3-android7'
+            versionCode 99
+            versionName '4.15.4-android7'
         } else {
             versionCode classboardCompat ? 95 : 94
             versionName classboardCompat ? '4.15.0-classboard-layout' : '4.15.0-tablet-runtime'

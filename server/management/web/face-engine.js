@@ -3,7 +3,7 @@ const FaceEngine=(()=>{
  const MODEL='sface-int8bq-v1';
  // Change this cache name when either of the two public binaries changes.
  const BINARY_CACHE='future-school-face-binaries-ec8580a-487a139';
- let librariesPromise=null,modelsPromise=null,sessionPromise=null,stream=null,cameraAttempt=0;
+ let librariesPromise=null,modelsPromise=null,sessionPromise=null,stream=null,cameraAttempt=0,cameraOwner=null;
  const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
  function script(src){return new Promise((resolve,reject)=>{const element=document.createElement('script');element.src=src;element.async=true;element.onload=resolve;element.onerror=()=>{element.remove();reject(new Error('人脸组件加载失败，请检查网络后重试'));};document.head.appendChild(element);});}
  function libraries(){if(!librariesPromise)librariesPromise=Promise.all([typeof faceapi==='undefined'?script('/face-runtime/face-api.min.js'):Promise.resolve(),typeof ort==='undefined'?script('/face-runtime/ort.wasm.min.js'):Promise.resolve()]).catch(error=>{librariesPromise=null;throw error;});return librariesPromise;}
@@ -58,6 +58,7 @@ const FaceEngine=(()=>{
  }
  async function open(video,facingMode='user'){
   stop();
+  cameraOwner=video;
   video.srcObject=null;
   const attempt=cameraAttempt;
   if(!window.isSecureContext)throw new Error('摄像头需要 HTTPS 安全连接或本机验收环境');
@@ -69,10 +70,20 @@ const FaceEngine=(()=>{
     video:{facingMode:rear?{exact:'environment'}:{ideal:'user'},width:{ideal:640},height:{ideal:480}},audio:false
    });
   }catch(error){
+   if(['NotAllowedError','SecurityError'].includes(error.name)){
+    const agent=navigator.userAgent;
+    const help=/MicroMessenger/i.test(agent)?'请在系统设置中允许微信使用相机，再从微信重新打开页面。':
+     /iPhone|iPad/i.test(agent)&&/Safari/i.test(agent)&&!/CriOS|EdgiOS/i.test(agent)?
+      '请在 Safari 的网站设置中允许使用相机，再重新打开页面。':
+      '请在地址栏的网站权限中允许使用摄像头，并检查系统相机权限。';
+    throw Object.assign(new Error('摄像头权限未开启。'+help),{permissionDenied:true});
+   }
+   if(error.name==='NotReadableError')throw new Error('无法使用摄像头，请关闭其他正在使用相机的应用后重试。');
    if(rear&&['OverconstrainedError','NotFoundError'].includes(error.name))throw new Error('未找到可用的后置摄像头，请使用前置摄像头');
+   if(error.name==='NotFoundError')throw new Error('未检测到可用镜头，请检查相机或尝试另一台设备。');
    throw error;
   }
-  if(attempt!==cameraAttempt||!video.isConnected){
+  if(attempt!==cameraAttempt||!video.isConnected||document.hidden){
    requested.getTracks().forEach(track=>track.stop());
    throw new Error('摄像头操作已取消');
   }
@@ -84,22 +95,32 @@ const FaceEngine=(()=>{
   return requested;
  }
  function stop(video){
-  if(!video||video.srcObject===stream){
+  if(!video||cameraOwner===video){
    cameraAttempt++;
    if(stream)stream.getTracks().forEach(track=>track.stop());
+   if(cameraOwner)cameraOwner.srcObject=null;
+   cameraOwner=null;
    stream=null;
   }
   if(video)video.srcObject=null;
  }
  async function capture(video,progress,onPortrait){
-  if(!video.videoWidth)throw new Error('摄像头尚未准备好，请稍候');
+  const attempt=cameraAttempt;
+  function checkCamera(){
+   if(attempt!==cameraAttempt||cameraOwner!==video||!video.isConnected||document.hidden||
+      !stream||stream.getVideoTracks()[0]?.readyState==='ended')throw new Error('相机已关闭，请重新打开');
+  }
+  checkCamera();
+  if(!video.videoWidth||video.readyState<2)throw new Error('摄像头尚未准备好，请稍候');
   const frames=[];
   for(let index=0;index<3;index++){
    progress?.('正在采集稳定人脸 '+(index+1)+'/3');
    if(index)await wait(350);
+   checkCamera();
    const frame=await descriptor(video,onPortrait&&index===1?face=>{
     try{onPortrait(portraitPng(face));}catch(_){/* Attendance can continue without a thumbnail. */}
    }:undefined);
+   checkCamera();
    if(!frame)throw new Error('画面中必须只有一张清晰人脸');
    frames.push(frame);
   }

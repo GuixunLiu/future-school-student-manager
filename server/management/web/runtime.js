@@ -54,7 +54,59 @@ function notify(text){
  const notice=$('notice');notice.textContent=text;
  noticeTimer=setTimeout(()=>{notice.textContent='';},6000);
 }
-function showError(error){notify(error.message||'操作未完成，请刷新后核对');}
+// Keep browser constraints and group the fields that blocked this submission.
+let fieldIssueSequence=0;
+function attachFormIssues(form){
+ const summary=node('div',undefined,'form-issues');
+ summary.setAttribute('role','alert');summary.tabIndex=-1;
+ const issues=new Map();
+ let scheduled=false;
+ function render(){
+  scheduled=false;
+  if(!form.isConnected)return;
+  const links=[];
+  for(const [control,issue] of issues){
+   if(control.form!==form||!control.willValidate||control.validity.valid){
+    issue.remove();issues.delete(control);control.removeAttribute('aria-invalid');
+    const ids=control.getAttribute('aria-describedby')?.split(' ').filter(id=>id!==issue.id).join(' ');
+    if(ids)control.setAttribute('aria-describedby',ids);else control.removeAttribute('aria-describedby');
+    continue;
+   }
+   const label=control.labels?.[0];
+   const name=control.getAttribute('aria-label')||label?.firstChild?.textContent.trim()||
+    label?.querySelector('span')?.textContent||control.placeholder||'第 '+(links.length+1)+' 项';
+   issue.textContent=control.validity.valueMissing?(control.type==='checkbox'?'请核对并勾选':control.tagName==='SELECT'?'请选择一项':'请填写此项'):control.validationMessage;
+   links.push(button(name+' · '+issue.textContent,()=>{control.scrollIntoView({block:'center'});control.focus();},'secondary'));
+  }
+  if(!links.length){summary.remove();return;}
+  summary.replaceChildren(node('strong','有 '+links.length+' 项需要修正'),...links);
+  if(!summary.isConnected)form.prepend(summary);
+ }
+ form.addEventListener('invalid',event=>{
+  const control=event.target;
+  if(!control.labels?.length)return;
+  event.preventDefault();
+  if(!issues.has(control)){
+   const issue=node('small',undefined,'field-issue');
+   issue.id='field-issue-'+(++fieldIssueSequence);
+   control.setAttribute('aria-invalid','true');
+   control.setAttribute('aria-describedby',[control.getAttribute('aria-describedby'),issue.id].filter(Boolean).join(' '));
+   control.labels[0].after(issue);issues.set(control,issue);
+  }
+  if(!scheduled){scheduled=true;queueMicrotask(()=>{render();if(summary.isConnected)summary.focus();});}
+ },true);
+ for(const type of ['input','change'])form.addEventListener(type,()=>{
+  if(issues.size&&!scheduled){scheduled=true;queueMicrotask(render);}
+ });
+}
+function showError(error){
+ const dialog=$('device-dialog'),host=dialog?.open?$('dialog-content'):$('main');
+ if(!host){notify(error.message);return;}
+ host.querySelector('.form-problem')?.remove();
+ const alert=node('div',undefined,'form-problem');alert.tabIndex=-1;alert.setAttribute('role','alert');
+ alert.append(node('span',error.message||'操作未完成，请刷新后核对'),button('关闭提示',()=>alert.remove(),'secondary'));
+ host.prepend(alert);alert.focus();
+}
 function runtimeAuthHeaders(role=workbenchRole,campus=workbenchCampus){
  return token?{Authorization:'Bearer '+token,...(role?{'X-Workbench-Role':role}:{}),
   ...(role==='campus_admin'&&campus?{'X-Workbench-Campus':campus}:{})}:{};
@@ -110,7 +162,7 @@ function studentIdentityLine(student,label,context){
  else requestAnimationFrame(load);
  return line;
 }
-async function api(path,body,method,role=workbenchRole,campus=workbenchCampus){const response=await fetch(path,{method:method||(body===undefined?'GET':'POST'),headers:{...runtimeAuthHeaders(role,campus),...(body!==undefined?{'Content-Type':'application/json'}:{})},body:body===undefined?undefined:JSON.stringify(body),cache:'no-store'});let data;try{data=await response.json();}catch{data=null;}if(!response.ok||!data){if(response.status===401&&token)login();const error=Error(data?.error?.message||'服务暂时不可用，请稍后重试（'+response.status+'）');error.status=response.status;error.code=data?.error?.code;throw error;}return data;}
+async function api(path,body,method,role=workbenchRole,campus=workbenchCampus,signal){const response=await fetch(path,{signal,method:method||(body===undefined?'GET':'POST'),headers:{...runtimeAuthHeaders(role,campus),...(body!==undefined?{'Content-Type':'application/json'}:{})},body:body===undefined?undefined:JSON.stringify(body),cache:'no-store'});let data;try{data=await response.json();}catch{data=null;}if(!response.ok||!data){if(response.status===401&&token)login();const error=Error(data?.error?.message||'服务暂时不可用，请稍后重试（'+response.status+'）');error.status=response.status;error.code=data?.error?.code;throw error;}return data;}
 function login(){
  token='';identity=accountIdentity=workbenchRole=workbenchCampus=null;$('identity').replaceChildren();$('device-dialog').close();
  document.body.classList.remove('choosing-workbench-role');
@@ -120,23 +172,51 @@ function login(){
  const passwordField=password.closest('label'),passwordRow=node('div',undefined,'login-password-row');
  const reveal=button('显示密码',()=>{
   const visible=password.type==='password';password.type=visible?'text':'password';
-  reveal.textContent=visible?'隐藏密码':'显示密码';
+  reveal.textContent=(visible?'隐藏':'显示')+(activate?'激活码':'密码');
  },'secondary login-password-toggle');
  reveal.setAttribute('aria-controls','login-password');password.id='login-password';passwordField.classList.add('login-password-label');
  passwordField.after(passwordRow);passwordRow.append(passwordField,reveal);
+ const mode=button('首次登录或重置后激活',()=>{
+  activate=!activate;
+  password.value=next.value=again.value=errorMessage.textContent='';
+  password.autocomplete=activate?'one-time-code':'current-password';
+  passwordField.firstChild.textContent=activate?'一次性激活码':'密码';
+  for(const input of [next,again]){input.disabled=!activate;input.closest('label').hidden=!activate;}
+  panel.querySelector('h1').textContent=activate?'激活账号':'登录统一工作台';
+  submit.textContent=activate?'设置密码并登录':'登录';
+  help.hidden=!activate;
+  mode.textContent=activate?'返回密码登录':'首次登录或重置后激活';
+  password.type='password';reveal.textContent=activate?'显示激活码':'显示密码';
+  account.focus();
+ },'secondary');
+ let activate=false;
+ const next=field(form,'设置个人密码','password'),again=field(form,'确认个人密码','password');
+ for(const input of [next,again]){
+  input.autocomplete='new-password';input.disabled=true;input.closest('label').hidden=true;
+ }
  const submit=node('button','登录'),errorMessage=node('p',undefined,'workbench-form-error');
- errorMessage.setAttribute('role','alert');submit.type='submit';form.append(errorMessage,submit);panel.append(form);$('main').replaceChildren(panel);
+ const help=node('p','激活码由管理员单独提供，24 小时内有效。请设置个人专用密码，避免使用共用或常用密码。','hint');
+ help.hidden=true;
+ errorMessage.setAttribute('role','alert');submit.type='submit';form.append(help,errorMessage,submit,mode);panel.append(form);$('main').replaceChildren(panel);
  form.addEventListener('submit',async event=>{
   event.preventDefault();submit.disabled=true;errorMessage.textContent='';
   try{
-   const result=await api('/v1/auth/login',{login:account.value.trim(),password:password.value});
+   if(activate&&next.value!==again.value){again.focus();throw Error('两次输入的密码不一致');}
+   const result=await api(activate?'/v1/auth/activate':'/v1/auth/login',{
+    login:account.value.trim(),password:password.value,...(activate?{new_password:next.value}:{})});
+   next.value=again.value='';
    password.value='';token=result.access_token;accountIdentity=await api('/v1/me');
+   if(accountIdentity.legacy_password)notify('此账号仍在使用旧密码，请在个人资料中更新。');
    const roles=availableWorkbenchRoles();
    if(roles.length>1)chooseWorkbenchRole();
    else if(roles.length===1)await activateWorkbenchRole(roles[0]);
    else throw Error('当前账号尚未分配工作台权限');
   }catch(error){
-   if(errorMessage.isConnected){errorMessage.textContent=error.message;if(error.status===401)password.focus();}
+   if(errorMessage.isConnected){
+    errorMessage.textContent=error.status===401?(activate?'账号或激活码无效。请核对是否已使用或超过 24 小时。':
+     '账号或密码无效。原共用密码已停用，请联系账号管理员核验身份并领取激活码。'):error.message;
+    if(error.status===401){password.value='';password.focus();}
+   }
    else showError(error);
   }finally{submit.disabled=false;}
  });
@@ -224,6 +304,7 @@ function managementIdentity(){
  summary.append(avatar,node('span',[name,role].filter(Boolean).join(' · '),'workbench-account-name'));
  const controls=node('div',undefined,'workbench-account-actions');
  controls.append(button('个人资料',()=>goWorkbenchSection('profile',{close:()=>{account.open=false;}}),'secondary profile-open'));
+ if(person.legacy_password)controls.prepend(node('small','请在个人资料更新旧密码','hint'));
  if(availableWorkbenchRoles().length>1)controls.append(button('切换身份',()=>{
   if(!confirmWorkbenchLeave())return;
   account.open=false;chooseWorkbenchRole(true);
@@ -282,7 +363,11 @@ async function personalProfilePage(){
   }catch(error){passwordStatus.textContent=error.message;}
   finally{change.disabled=false;}
  });
- layout.append(details,security);$('main').replaceChildren(heading,layout);
+ if(identity?.legacy_password){
+  security.prepend(node('p','此账号沿用升级前的密码。请改为本人专用密码，其他已登录的设备会同时退出。','hint'));
+  layout.append(security,details);
+ }else layout.append(details,security);
+ $('main').replaceChildren(heading,layout);
 }
 async function deviceDashboard(){
  const {items:devices}=await api('/v1/admin/devices');
@@ -349,10 +434,40 @@ async function openEnrollment(){
  });
 }
 function showActivation(result){
- const content=directoryDialog('请在平板上输入开通码');
- content.append(node('p',[result.campus_name,result.name,'开通码仅显示一次'].filter(Boolean).join(' · '),'hint'),node('div',result.activation_code,'activation-code'));
- const actions=node('div',undefined,'dialog-actions');actions.append(button('复制开通码',async()=>{try{await navigator.clipboard.writeText(result.activation_code);notify('开通码已复制，请安全交给平板操作人员');}catch(error){showError(error);}}));content.append(actions,node('p','平板路径：设置 → 网页主管理连接 → 使用一次性开通码（新版）；已开通设备请选择“安全换绑”。'));
- if(!$('device-dialog').open)$('device-dialog').showModal();
+ const dialog=$('device-dialog'),content=directoryDialog('请在平板上输入开通码');
+ const code=node('div',result.activation_code,'activation-code'),timer=node('p',undefined,'hint');
+ timer.setAttribute('role','timer');
+ const actions=node('div',undefined,'dialog-actions');
+ const deadline=Number(result.activation_expires_at)*1000;
+ const copy=button('复制开通码',async()=>{
+  if(!update())return;
+  await navigator.clipboard.writeText(code.textContent);
+  notify('开通码已复制，请安全交给平板操作人员');
+ });
+ const reissue=button('重新生成开通码',async()=>{
+  reissue.disabled=true;
+  try{await reissueDevice({id:result.device_id,name:result.name});}finally{reissue.disabled=false;}
+ },'secondary');
+ content.append(node('p',[result.campus_name,result.name,'开通码仅显示一次'].filter(Boolean).join(' · '),'hint'),code,timer,actions,
+  node('p','在平板设置中打开「网页主管理连接」，选择「使用一次性开通码」。已开通的平板请选择「安全换绑」。'));
+ actions.append(copy,reissue);
+ if(!dialog.open)dialog.showModal();
+ function clearCode(){
+  clearInterval(interval);code.textContent='';copy.disabled=true;
+  dialog.removeEventListener('close',clearCode);
+ }
+ function update(){
+  if(!dialog.open||!code.isConnected){clearCode();return false;}
+  const left=Math.ceil((deadline-Date.now())/1000);
+  if(!Number.isFinite(left)||left<=0){
+   clearCode();timer.textContent='开通码已过期。如尚未开通，请重新生成。';return false;
+  }
+  timer.textContent='剩余有效时间 '+Math.floor(left/60)+':'+String(left%60).padStart(2,'0')+' · 使用后立即失效';
+  return true;
+ }
+ const interval=setInterval(update,1000);
+ dialog.addEventListener('close',clearCode,{once:true});
+ update();
 }
 async function logout(){try{await api('/v1/auth/logout',{},undefined,null);}finally{login();}}
 
@@ -374,6 +489,7 @@ function workbenchSections(){
   teacher&&identity.wechat_teacher_review_enabled&&['parent-applications','家长绑定申请','核实任教班级的监护人申请',teacherWechatApplications,'微信 我的孩子 审核'],
   manage&&['directory','学生与班级','查学生档案、班级和课程',adminDirectoryDashboard,'建班 新建课程 设置任课 退班 学籍'],
   campus&&['long-absences','长期不来学生','审核教师申请、查看名单和恢复上课',()=>studentLongAbsenceDashboard(true),'停课 暂停 恢复活跃'],
+  (teacher||campus||reviewer)&&['attendance-fixes',reviewer?'考勤补差':'考勤纠错',teacher?'查看申请处理进度':reviewer?'核对结算后的考勤变化':'审核补签、误签和请假改到',()=>attendanceFixDashboard(),'补签 误签 修改签到 纠错'],
   teacher&&['my-transfers','我的调班申请','跟进本人提交的转班与升级申请',()=>staffRequestDashboard('teacher')],
   teacher&&['my-long-absences','我的长期不来申请','查看本人提交的长期不来申请',()=>studentLongAbsenceDashboard(false),'停课 暂停'],
   staff&&['transfer-requests','学生调班申请','处理校区转班与升级申请',()=>staffRequestDashboard('class')],
@@ -422,7 +538,11 @@ async function openWorkbenchPage(action){
  if(heading&&heading!==headingBefore){
   updateWorkbenchLocation();
   heading.tabIndex=-1;
-  heading.focus();
+  const restored=$('main').querySelector('[data-list-return]');
+  if(restored){
+   restored.focus({preventScroll:true});restored.scrollIntoView({block:'center'});
+   delete restored.dataset.listReturn;
+  }else heading.focus();
  }
 }
 function focusWorkbenchContent(){
@@ -617,6 +737,79 @@ function workbenchIcon(text){
  const icon=node('span',text,'workbench-icon');icon.setAttribute('aria-hidden','true');return icon;
 }
 
+// A route belongs to one signed-in identity, role and campus. No search terms go into history or storage.
+function workbenchListState(key){
+ if(!workbenchRoute)return {};
+ const lists=workbenchRoute.lists??=new Map();
+ if(!lists.has(key))lists.set(key,{});
+ return lists.get(key);
+}
+function listOrder(label,options,state,change){
+ const wrap=node('label',label),select=node('select');
+ for(const [id,title] of options)select.append(new Option(title,id));
+ select.value=state.order||'';
+ select.onchange=()=>{state.order=select.value;state.page=0;change();};
+ wrap.append(select);
+ return wrap;
+}
+function listPager(total,state,container,render,name){
+ const last=Math.max(0,Math.ceil(total/20)-1);
+ state.page=Math.min(last,state.page||0);
+ container.replaceChildren();
+ if(last){
+  async function move(to){
+   state.page=to;await render();
+   const info=container.querySelector('[role="status"]');
+   if(!info||!info.isConnected)return;
+   info.focus({preventScroll:true});info.scrollIntoView({block:'center'});
+  }
+  const prev=button('上一页',()=>move(state.page-1),'secondary'),next=button('下一页',()=>move(state.page+1),'secondary');
+  prev.disabled=!state.page;next.disabled=state.page===last;
+  const info=node('span','第 '+(state.page+1)+' / '+(last+1)+' 页');
+  info.setAttribute('role','status');info.tabIndex=-1;
+  container.setAttribute('aria-label',name+'分页');container.append(prev,info,next);
+ }
+}
+function listPage(items,state,container,render,name){
+ listPager(items.length,state,container,render,name);
+ return items.slice(20*state.page,20*(state.page+1));
+}
+function workbenchMore(label,actions){
+ const disclosure=node('details',undefined,'row-more'),control=node('summary','更多');
+ control.setAttribute('aria-label',label+'的更多操作');
+ disclosure.append(control,...actions);
+ disclosure.addEventListener('toggle',()=>{
+  if(disclosure.open&&disclosure.getBoundingClientRect().bottom>innerHeight-85)
+   disclosure.scrollIntoView({block:'center',behavior:'instant'});
+ });
+ disclosure.addEventListener('keydown',event=>{
+  if(event.key==='Escape'&&disclosure.open){
+   event.preventDefault();event.stopPropagation();disclosure.open=false;control.focus();
+  }
+ });
+ disclosure.addEventListener('click',event=>{
+  if(event.target.closest('button')){disclosure.open=false;control.focus({preventScroll:true});}
+ });
+ return disclosure;
+}
+function tableEssentials(table,extra,anchor=0){
+ workbenchRecordCards(table);
+ table.classList.add('list-compact');
+ for(const cell of table.tBodies[0].rows[0]?.cells||[]){
+  if(cell.classList.contains('list-number'))table.tHead.rows[0].cells[cell.cellIndex].classList.add('list-number');
+ }
+ for(const row of table.tBodies[0].rows){
+  const cells=extra.map(i=>row.cells[i]).filter(Boolean);
+  if(!cells.length)continue;
+  for(const cell of cells)cell.classList.add('list-extra');
+  const toggle=button('展开详情',()=>{
+   const open=row.classList.toggle('list-expanded');
+   toggle.setAttribute('aria-expanded',String(open));toggle.textContent=open?'收起详情':'展开详情';
+  },'secondary list-expand');
+  toggle.setAttribute('aria-expanded','false');
+  row.cells[anchor].append(toggle);
+ }
+}
 function workbenchRecordCards(table){
  if(!table)return;
  table.classList.add('workbench-record-cards');table.setAttribute('role','table');
@@ -674,28 +867,128 @@ function workbenchLowHoursStudents(items){
   const id=item.student_id||item.id;
   if(!id||item.active===false||item.annual_fee_class||item.annual_program_name||item.balance_units==null||
      lessonHours(item.balance_units)>LOW_HOURS_LIMIT)continue;
-  if(!students.has(id))students.set(id,{name:item.name,units:item.balance_units,classes:new Set()});
+  if(!students.has(id))students.set(id,{id,name:item.name,ref:item.external_ref,units:item.balance_units,classes:new Set()});
   const student=students.get(id);
   for(const name of item.class_names||[item.class_name])if(name)student.classes.add(name);
  }
  return [...students.values()].sort((a,b)=>a.units-b.units||a.name.localeCompare(b.name,'zh-CN'));
 }
 
-function openWorkbenchLowHours(students){
- const content=directoryDialog('课时不足学生');
- content.append(node('p','剩余课时 ≤ '+LOW_HOURS_LIMIT+' 课时 · '+students.length+' 人','workbench-low-hours-summary'));
- if(students.length){
-  const list=node('ul',undefined,'workbench-low-hours-list');
-  list.tabIndex=0;list.setAttribute('role','list');list.setAttribute('aria-label','课时不足学生名单');
-  for(const student of students){
-   const row=node('li'),name=node('div');name.append(node('strong',student.name));
+const followupLabels={contacted:'已联系',considering:'考虑中',callback:'约定回访',declined:'暂不续费'};
+function lowHoursScope(){
+ return hasStaffRole('teacher')?'teacher':hasStaffRole('campus_admin')?'campus':null;
+}
+function followupSummary(record){
+ const when=chinaDateKey(new Date(record.created_at*1000));
+ return [when,record.teacher_name,followupLabels[record.state],record.closed_at?'已续费':
+  record.next_date?(record.due?'应回访 ':'回访 ')+record.next_date:''].filter(Boolean).join(' · ');
+}
+function buildFollowupEditor(student,account,scope,today,afterSave){
+ const details=node('details',undefined,'low-hours-editor');
+ const summary=node('summary','记录跟进');
+ summary.setAttribute('aria-label','记录跟进 · '+student.name);
+ const form=node('form',undefined,'directory-form'),latest=account.history[0];
+ const assignee=node('select'),label=node('label','跟进老师及班级');
+ assignee.setAttribute('aria-label','跟进老师及班级');assignee.required=true;
+ if(account.choices.length>1)assignee.append(new Option('请选择本次跟进老师',''));
+ account.choices.forEach((choice,i)=>{
+  assignee.append(new Option(choice.teacher_name+' · '+choice.class_name,String(i)));
+  if(latest&&!latest.closed_at&&choice.teacher_id===latest.teacher_id&&choice.class_id===latest.class_id)assignee.value=String(i);
+ });
+ label.append(assignee);form.append(label);
+ const state=node('select'),statusLabel=node('label','联系结果');
+ for(const [key,name] of Object.entries(followupLabels))state.append(new Option(name,key));
+ statusLabel.append(state);form.append(statusLabel);
+ const next=field(form,'下次回访日期（选填）','date');next.min=today;next.required=false;
+ state.addEventListener('change',()=>{
+  next.disabled=state.value==='declined';next.required=state.value==='callback';
+  next.parentElement.firstChild.textContent=next.required?'下次回访日期（必填）':'下次回访日期（选填）';
+ });
+ const note=field(form,'备注（选填）');note.maxLength=200;note.required=false;
+ const submit=node('button','保存跟进');submit.type='submit';
+ const feedback=node('p','','hint');feedback.setAttribute('role','alert');
+ form.append(node('p','只记录联系情况。续费奖励以收款单登记的跟进老师为准。','hint'),submit,feedback);
+ const command=directoryCommandState(form);
+ form.addEventListener('submit',async event=>{
+  event.preventDefault();if(submit.disabled)return;
+  const choice=account.choices[Number(assignee.value)];
+  if(!choice)return;
+  submit.disabled=true;feedback.textContent='';
+  try{
+   await api('/v1/low-hours/'+scope,command({student_id:student.id,class_id:choice.class_id,teacher_id:choice.teacher_id,
+    state:state.value,next_date:next.disabled?null:next.value||null,note:note.value.trim(),previous_id:latest?.id||null,
+    balance_revision:account.balance_revision}));
+   if(form.isConnected){notify('跟进已保存');afterSave();}
+  }catch(error){feedback.textContent=error.message;submit.disabled=false;}
+ });
+ details.addEventListener('toggle',()=>{
+  if(details.open)details.closest('li')?.scrollIntoView({block:'start'});
+ });
+ details.append(summary,form);
+ return details;
+}
+function openWorkbenchLowHours(students,dueOnly=false,onSave=null,retry=false){
+ const content=directoryDialog('课时不足学生'),dialog=$('device-dialog'),session=identity;
+ const scope=lowHoursScope(),list=node('ul',undefined,'workbench-low-hours-list'),status=node('p','','hint');
+ const tools=node('div',undefined,'low-hours-tools'),range=node('select');
+ range.setAttribute('aria-label','按剩余课时筛选');
+ const options=[['all','全部课时',()=>true],['debt','欠课',s=>s.units<0],
+  ['urgent','0 至 3 课时',s=>s.units>=0&&lessonHours(s.units)<=3],
+  ['low','超过 3 至 10 课时',s=>lessonHours(s.units)>3]];
+ for(const [key,label,test] of options)range.append(new Option(label+'（'+students.filter(test).length+'）',key));
+ if(scope==='teacher')range.append(new Option('待我回访','due'));
+ if(dueOnly)range.value='due';
+ const refresh=button('刷新名单',()=>load(true),'secondary');
+ tools.append(range,refresh);status.setAttribute('role','status');
+ const total=node('p',undefined,'workbench-low-hours-summary');
+ content.append(total,tools,status,list);
+ list.tabIndex=0;list.setAttribute('role','list');list.setAttribute('aria-label','课时不足学生名单');
+ let accounts=new Map(),today=chinaToday();
+ function render(){
+  total.textContent='剩余课时 ≤ '+LOW_HOURS_LIMIT+' 课时 · '+students.length+' 人';
+  for(const [i,entry] of options.entries())range.options[i].textContent=entry[1]+'（'+students.filter(entry[2]).length+'）';
+  const filter=options.find(entry=>entry[0]===range.value)?.[2]||((s)=>accounts.get(s.id)?.history[0]?.due);
+  const visible=students.filter(filter);list.replaceChildren();
+  for(const student of visible){
+   const row=node('li'),name=node('div'),account=accounts.get(student.id);
+   name.append(node('strong',student.name));
+   if(student.ref)name.append(node('small',student.ref));
    if(student.classes.size)name.append(node('small',[...student.classes].join('、')));
-   row.append(name,node('span',teacherLessonHours(student.units),'workbench-low-hours-balance'));list.append(row);
+   row.append(name,node('span',(student.units<0?'欠课 · ':lessonHours(student.units)<=3?'优先跟进 · ':'')+teacherLessonHours(student.units),'workbench-low-hours-balance'));
+   if(account){
+    name.append(node('small','任课 · '+[...new Set(account.choices.map(x=>x.teacher_name))].join('、')));
+    if(account.history.length){
+     const past=node('details',undefined,'low-hours-past');
+     past.append(node('summary','最近跟进 · '+followupSummary(account.history[0])));
+     for(const entry of account.history)past.append(node('p',followupSummary(entry)+(entry.note?'　'+entry.note:'')));
+     row.append(past);
+    }
+    row.append(buildFollowupEditor(student,account,scope,today,()=>{onSave?.();load(true);}));
+   }
+   list.append(row);
   }
-  content.append(list);
- }else content.append(node('p','当前没有符合条件的学生。','workbench-overview-empty'));
- $('device-dialog').showModal();
+  if(!visible.length)list.append(node('p',range.value==='due'?'暂无到期回访。':'当前没有符合条件的学生。','workbench-overview-empty'));
+ }
+ async function load(reload){
+  if(refresh.disabled)return;
+  refresh.disabled=true;status.textContent='正在核对名单…';
+  try{
+   const [progress,roster]=await Promise.all([scope?api('/v1/low-hours/'+scope):null,
+    reload?api(scope==='teacher'?'/v1/teacher/students':'/v1/admin/students'):null]);
+   if(!list.isConnected||session!==identity||!dialog.open)return;
+   if(roster)students=workbenchLowHoursStudents(roster.items);
+   accounts=new Map((progress?.items||[]).map(x=>[x.student_id,x]));
+   today=progress?.today||chinaToday();
+   status.textContent=scope&&students.length?'按账户从少到多排序，年费班不计入。':'';
+   render();
+  }catch(error){status.textContent='暂时无法核对最新记录，请刷新名单。';}
+  finally{refresh.disabled=false;}
+ }
+ range.addEventListener('change',render);
+ if(!dialog.open)dialog.showModal();
+ if(!dueOnly&&!retry)render();
  const title=$('dialog-title');title.tabIndex=-1;title.focus();
+ load(dueOnly||retry);
 }
 
 function workbenchLessonStatus(lesson,now){
@@ -704,7 +997,75 @@ function workbenchLessonStatus(lesson,now){
  return now<lesson.ends_at?'上课中':'已结束';
 }
 
-function workbenchLessons(panel,items,inspect,date){
+function workbenchClassFocus(host,items,inspect,date,now){
+ const teacher=hasStaffRole('teacher'),campus=hasStaffRole('campus_admin');
+ if(!teacher&&!campus||date!==chinaToday())return;
+ const scheduled=items.filter(item=>item.state==='scheduled').sort((a,b)=>a.starts_at-b.starts_at);
+ const current=scheduled.filter(x=>x.starts_at<=now&&x.ends_at>now);
+ const next=scheduled.find(x=>x.starts_at>now);
+ const missing=x=>x.missing_count??Math.max(0,x.expected_count-x.arrived_count-(x.leave_count||0));
+ host.replaceChildren();
+ if(teacher){
+  for(const item of [...current,...(next?[next]:[])]){
+   const live=current.includes(item),row=node('div',undefined,'overview-focus-row'),text=node('div');
+   text.append(node('small',live?'正在上课':'下一节'),node('strong',item.class_name),
+    node('p',(item.flexible_checkin?flexibleCheckinLabel(item):lessonTime(item.starts_at)+' – '+lessonTime(item.ends_at))+
+     ' · 应到 '+item.expected_count+' 人 · 未签到 '+missing(item)+' 人'));
+   const enter=button(live?'进入课堂':'查看课堂名单',()=>openWorkbenchDetail(()=>inspect(item),{previous:()=>teacherDashboard(date)}),live?'':'secondary');
+   enter.setAttribute('aria-label',(live?'进入课堂 · ':'查看课堂名单 · ')+item.class_name);
+   row.append(text,enter);host.append(row);
+  }
+  if(!host.childElementCount)host.append(node('p',scheduled.length?'今天的课程已结束。':'今天没有安排课程。','overview-brief'));
+ }else{
+  const ended=scheduled.filter(item=>item.ends_at<=now&&missing(item)>0);
+  const total=key=>scheduled.reduce((n,item)=>n+Number(item[key]||0),0);
+  host.append(node('p','今日实到 '+total('arrived_count')+' / 应到 '+total('expected_count')+' 人次 · 上课中 '+current.length+' 节','overview-brief'));
+  if(ended.length){
+   const details=node('details',undefined,'overview-exceptions');
+   details.append(node('summary',ended.length+' 节已下课仍有学生未签到'));
+   for(const item of ended)details.append(button(item.class_name+' · '+missing(item)+' 人未签到',()=>inspect(item),'secondary'));
+   host.append(details);
+  }
+ }
+ host.hidden=false;
+}
+
+function ownerCampusPanel(){
+ const panel=node('section',undefined,'workbench-overview-panel owner-campus-panel'),session=identity;
+ async function load(){
+  panel.replaceChildren(node('p','正在核对各校区数据…','overview-brief'));
+  try{
+   const data=await api('/v1/owner/campus-overview');
+   if(!panel.isConnected||session!==identity)return;
+   const head=node('div',undefined,'workbench-panel-heading');
+   head.append(node('h2',data.month+' · 各校区经营情况'),
+    button('查看全校月报',()=>goWorkbenchSection('monthly',{action:()=>adminMonthlyReport(data.month)}),'workbench-text-button'));
+   const grid=node('div',undefined,'overview-campus-grid'),money=n=>'¥'+(n/100).toLocaleString('zh-CN',{minimumFractionDigits:2,maximumFractionDigits:2});
+   for(const item of data.items.filter(row=>row.current_period)){
+    const old=data.items.find(row=>row.id===item.id&&!row.current_period);
+    const card=node('section'),details=node('details');
+    card.append(node('h3',item.name));
+    for(const [key,label] of [['enrolled','纳新实收'],['renewed','续费实收']]){
+     const line=node('p'),diff=old?item[key]-old[key]:null;
+     line.append(node('span',label),node('strong',money(item[key])),node('small',diff==null?'暂无对比':diff===0?'持平':(diff>0?'+':'−')+money(Math.abs(diff))));
+     card.append(line);
+    }
+    const rate=row=>row?.expected?(100*row.arrived/row.expected).toFixed(1)+'%':'暂无已结课数据';
+    details.append(node('summary','到课率 '+rate(item)),node('p','本月实到 '+item.arrived+' / 应到 '+item.expected+' 人次'),
+     node('p','上月到课率 '+rate(old)));
+    if(old)details.append(node('p','上月纳新 '+money(old.enrolled)+' · 续费 '+money(old.renewed)));
+    card.append(details);
+    if(item.unknown||old?.unknown)card.append(node('small','存在未登记实收的记录，仅比较已知金额。'));
+    grid.append(card);
+   }
+   panel.replaceChildren(head,node('p','实收按业务月汇总，未扣退款。差额与 '+data.previous+' 整月比较，到课率只统计已结束课程。','overview-brief'),grid);
+   if(!grid.childElementCount)panel.append(node('p','暂无校区记录。','overview-brief'));
+  }catch(error){if(panel.isConnected)panel.replaceChildren(node('p','校区数据加载失败。','overview-brief'),button('重试',load,'secondary'));}
+ }
+ load();return panel;
+}
+
+function workbenchLessons(panel,items,inspect,date,focus){
  clearTimeout(dashboardClock);
  const tabs=node('div',undefined,'workbench-lesson-tabs'),list=node('div',undefined,'workbench-lesson-list');
  let selected='全部';
@@ -740,6 +1101,7 @@ function workbenchLessons(panel,items,inspect,date){
   clearTimeout(dashboardClock);
   if(!panel.isConnected)return;
   const now=Date.now()/1000;
+  workbenchClassFocus(focus,items,inspect,date,now);
   for(let i=0;i<controls.length;i++)controls[i].setAttribute('aria-pressed',String(statuses[i]===selected));
   let visible=0;
   for(const {item,row,open,badge} of rows){
@@ -766,13 +1128,17 @@ function workbenchOverview({date=chinaToday(),loadLessons,inspect,dateControls,s
  const page=node('div',undefined,'workbench-overview'),header=node('div',undefined,'workbench-overview-heading'),copy=node('div');
  copy.append(node('h1',today?'今日工作台':'工作台'),node('p',teacherDisplayDate.format(new Date(date+'T12:00:00+08:00'))));
  header.append(copy);page.append(header);
+ const focus=node('section',undefined,'workbench-overview-panel overview-focus');focus.hidden=true;
+ if(hasStaffRole('owner'))page.append(ownerCampusPanel());
+ if(today)page.append(focus);
+ else header.append(node('p','所选日期只影响课程和应到人次，待办与课时余额显示当前情况。','hint'));
  const enrollment=entries.get('enrollment');
  if(enrollment)header.append(button('纳新登记',()=>goWorkbenchSection('enrollment')));
  if(dateControls)header.append(dateControls);
  const metrics=node('div',undefined,'workbench-metrics'),courses=workbenchMetric(today?'今日课程':'当日课程','节');
  const expected=workbenchMetric('应到学生','人次'),pending=workbenchMetric('待处理事项','项');
  let lowHoursStudents=[];
- const low=workbenchMetric('课时不足','人',()=>openWorkbenchLowHours(lowHoursStudents));
+ const low=workbenchMetric('课时不足','人',()=>openWorkbenchLowHours(lowHoursStudents,false,loadReminders));
  pending.card.classList.add('workbench-metric-pending');
  if(loadLessons)metrics.append(courses.card,expected.card);
  metrics.append(pending.card);if(balanceEndpoint)metrics.append(low.card);
@@ -803,31 +1169,44 @@ function workbenchOverview({date=chinaToday(),loadLessons,inspect,dateControls,s
    const scheduled=items.filter(item=>item.state==='scheduled');
    courses.show(scheduled.length,items.length===scheduled.length?'已安排':(items.length-scheduled.length)+' 节已取消');
    expected.show(scheduled.reduce((sum,item)=>sum+item.expected_count,0),'按课次汇总');
-   loading.remove();workbenchLessons(lessons,items,inspect,date);
+   loading.remove();workbenchLessons(lessons,items,inspect,date,focus);
   }).catch(()=>{
-   if(active()){loading.textContent='暂时无法读取课程。';courses.show(null,'暂不可用');expected.show(null,'暂不可用');}
+   if(active()){loading.replaceChildren(document.createTextNode('暂时无法读取课程。'),button('重试',openWorkbenchHome,'secondary'));courses.show(null,'暂不可用');expected.show(null,'暂不可用');}
   });
  }
- reminderBody.append(status('正在加载待办…'));
+ let request=0;
+ function loadReminders(){
+ const version=++request;
+ reminderBody.replaceChildren(status('正在加载待办…'));
  Promise.allSettled(reminderSources(chinaToday()).map(async source=>source.read(await api(source.endpoint)))).then(results=>{
-  if(!active())return;
-  const available=results.flatMap(result=>result.status==='fulfilled'?result.value:[]),partial=results.some(result=>result.status==='rejected');
-  pending.show(partial&&!available.length?null:available.length,partial?'部分提醒暂不可用':'按提醒类别统计');
+  if(!active()||version!==request)return;
+  const available=results.flatMap(result=>result.status==='fulfilled'?result.value:[]).filter(item=>item.group==='待我处理'),partial=results.some(result=>result.status==='rejected');
+  if(hasStaffRole('performance_reviewer')){
+   const rank=item=>item.title.includes('未交')?0:item.title.includes('奖励')?1:item.section==='review'?2:3;
+   available.sort((a,b)=>rank(a)-rank(b));
+  }else available.sort((a,b)=>Number(b.section==='due-followups')-Number(a.section==='due-followups'));
+  pending.show(partial&&!available.length?null:available.reduce((sum,item)=>sum+item.count,0),partial?'部分提醒暂不可用':'待我处理 · 按记录统计');
   reminderBody.replaceChildren();
   for(const item of available.slice(0,3)){
    const row=node('div',undefined,'workbench-todo'),copy=node('div');
-   const open=button('查看',()=>openWorkbenchReminder(item),'workbench-text-button');open.setAttribute('aria-label','查看'+item.title);
+   const open=button('查看',()=>item.section==='due-followups'?openWorkbenchLowHours([],true,loadReminders):openWorkbenchReminder(item),'workbench-text-button');open.setAttribute('aria-label','查看'+item.title);
    copy.append(node('strong',item.title),node('p',item.detail));row.append(workbenchIcon('◷'),copy,open);reminderBody.append(row);
   }
   if(!available.length)reminderBody.append(status(partial?'暂时无法读取待办。':'当前没有需要处理的事项。'));
+  if(partial)reminderBody.append(button('重新加载待办',loadReminders,'secondary'));
  });
+ }
+ loadReminders();
  if(balanceEndpoint){
   api(balanceEndpoint).then(({items})=>{
    if(!active())return;
    lowHoursStudents=workbenchLowHoursStudents(items);
    low.show(lowHoursStudents.length,'剩余课时 ≤ '+LOW_HOURS_LIMIT+' 课时 · 查看名单 →');
    low.card.disabled=false;
-  }).catch(()=>{if(active())low.show(null,'暂时无法读取课时余额');});
+  }).catch(()=>{if(active()){
+   low.show(null,'加载失败 · 点此重试');low.card.disabled=false;
+   low.card.addEventListener('click',event=>{event.stopImmediatePropagation();openWorkbenchLowHours([],false,loadReminders,true);},true);
+  }});
  }
 }
 
@@ -862,5 +1241,25 @@ $('close-dialog').addEventListener('click',()=>$('device-dialog').close());
 $('close-sheet').addEventListener('click',()=>$('close-dialog').click());
 new MutationObserver(()=>{$('close-sheet').disabled=$('close-dialog').disabled;})
  .observe($('close-dialog'),{attributes:true,attributeFilter:['disabled']});
-$('device-dialog').addEventListener('close',()=>FaceEngine.stop());
+$('device-dialog').addEventListener('close',()=>{if(!$('device-dialog').open)FaceEngine.stop();});
+// Mobile keyboards resize the visual viewport independently of the layout viewport.
+if(window.visualViewport){
+ const dialog=$('device-dialog'),viewport=window.visualViewport;
+ function fitSheet(){
+  if(!dialog.open||viewport.scale!==1){
+   dialog.style.removeProperty('--sheet-height');dialog.style.removeProperty('--sheet-bottom');return;
+  }
+  dialog.style.setProperty('--sheet-height',Math.max(0,viewport.height-12)+'px');
+  dialog.style.setProperty('--sheet-bottom',Math.max(0,innerHeight-viewport.height-viewport.offsetTop)+'px');
+  const active=document.activeElement;
+  if(dialog.contains(active)&&active.matches('textarea,input,select')){
+   requestAnimationFrame(()=>{
+    if(dialog.open&&active===document.activeElement)active.scrollIntoView({block:'nearest'});
+   });
+  }
+ }
+ viewport.addEventListener('resize',fitSheet);
+ viewport.addEventListener('scroll',fitSheet);
+ new MutationObserver(fitSheet).observe(dialog,{attributes:true,attributeFilter:['open']});
+}
 login();

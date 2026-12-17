@@ -7,7 +7,7 @@ import os
 import re
 import secrets
 from typing import Annotated, Literal
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, unquote
 
 import psycopg
 from fastapi import Body, Depends, FastAPI, Header, Query, Request, Response
@@ -74,7 +74,67 @@ class BalanceDecisionInput(Input):
     reason: str = Field(min_length=1, max_length=200)
 
 
-class StudentEnrollmentInput(Input):
+class RewardBackupInput(Input):
+    user_id: str | None = Field(min_length=1,max_length=80)
+
+
+class CampusRewardRule(Input):
+    campus_id: str = Field(min_length=1,max_length=80)
+    starts_on: str = Field(pattern=r'^\d{4}-\d{2}-\d{2}$')
+    enrollment_cents: int = Field(ge=0,le=100000000)
+    renewal_cents: int = Field(ge=0,le=100000000)
+    referral_percent: int = Field(ge=0,le=100)
+
+
+class ReceiptDateInput(Input):
+    paid_on: str | None = Field(default=None, pattern=r'^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+
+
+class RegistrationInput(ReceiptDateInput):
+    shared_source_confirmed: bool | None = None
+
+
+class EnrollmentPayment(ReceiptDateInput):
+    amount_cents: int = Field(ge=0,le=1000000000)
+    note: str = Field(min_length=1,max_length=200)
+    command_ref: str | None = Field(default=None, min_length=1, max_length=80)
+
+
+class MonthlyDetailInput(Input):
+    month: str = Field(pattern=r'^[0-9]{4}-[0-9]{2}$')
+    kind: Literal['enrollment','renewal']
+    page: int = Field(default=1, ge=1, le=100000000)
+    order: Literal['','date','name','amount'] = ''
+    query: str = Field(default='', max_length=120)
+    missing: bool = False
+
+
+class ReceiptRefundInput(Input):
+    source_ref: str = Field(min_length=1,max_length=100)
+    amount_cents: int = Field(gt=0,le=1000000000)
+    purchased_units: int = Field(ge=0,le=10000000)
+    gifted_units: int = Field(ge=0,le=10000000)
+    reason: str = Field(min_length=1,max_length=200)
+    balance_revision: int = Field(ge=0)
+
+
+class RefundDecision(Input):
+    action: Literal['approved','posted','rejected']
+    note: str = Field(min_length=1,max_length=200)
+
+
+class CourseAccountChange(Input):
+    action: Literal['link','unlink']
+    target_id: str = Field(min_length=1,max_length=80)
+    reason: str = Field(min_length=1,max_length=200)
+    version: str = Field(pattern=r'^[0-9a-f]{64}$')
+
+
+class StudentEnrollmentInput(RegistrationInput):
+    linked_student_id: str | None = Field(default=None,min_length=1,max_length=80)
+    account_version: str | None = Field(default=None,pattern=r'^[0-9a-f]{64}$')
+    amount_cents: int = Field(ge=0,le=1000000000)
+    payment_note: str | None = Field(default=None,max_length=200)
     class_id: str = Field(min_length=1, max_length=80)
     campus_id: str | None = Field(default=None, min_length=1, max_length=80)
     name: str = Field(min_length=1, max_length=80)
@@ -132,9 +192,19 @@ class WorkbenchCampusLeadInput(Input):
 
 
 class WorkbenchBonusInput(Input):
-    action: Literal['confirmed', 'excluded']
+    action: Literal['confirmed', 'excluded', 'returned', 'supplemented']
+    expected_revision: int = Field(default=0, ge=0, le=2147483647)
     note: str = Field(default='', max_length=400)
     expected_cents: int | None = Field(default=None, ge=1, le=100000000)
+
+
+class RewardAdjustmentInput(Input):
+    action: Literal['requested', 'approved', 'rejected', 'withdrawn']
+    month: str = Field(pattern=r'^\d{4}-(0[1-9]|1[0-2])$')
+    expected_revision: int = Field(ge=0, le=2147483646, strict=True)
+    expected_cents: int = Field(ge=0, le=100000000, strict=True)
+    proposed_cents: int = Field(ge=0, le=100000000, strict=True)
+    reason: str = Field(min_length=1, max_length=400)
 
 
 class WorkbenchRenewalInput(Input):
@@ -174,6 +244,7 @@ class CourseTeachingFeeInput(Input):
 
 
 class ClassCreateInput(Input):
+    transfer_capacity: int | None = Field(default=None, ge=1, le=2147483647, strict=True)
     name: str = Field(min_length=1, max_length=80)
     course_id: str = Field(min_length=1, max_length=80)
     reason: str = Field(min_length=1, max_length=200)
@@ -197,6 +268,33 @@ class CampusClassCreateInput(ClassCreateInput):
 
 class ClassUpdateInput(ClassCreateInput):
     expected_version: int = Field(ge=0)
+
+
+class HandoverPreview(Input):
+    outgoing_id: str = Field(min_length=1, max_length=80)
+    incoming_id: str = Field(min_length=1, max_length=80)
+    effective_date: str = Field(pattern=r'^\d{4}-\d{2}-\d{2}$')
+    expected_version: int = Field(ge=0)
+
+
+class HandoverSubmit(HandoverPreview):
+    preview_key: str = Field(min_length=64, max_length=64)
+    reason: str = Field(min_length=1, max_length=200)
+    command_ref: str = Field(min_length=1, max_length=80)
+
+
+class HandoverCancel(Input):
+    handover_id: str = Field(min_length=1, max_length=80)
+    reason: str = Field(min_length=1, max_length=200)
+    command_ref: str = Field(min_length=1, max_length=80)
+
+
+class SubstituteFeeInput(Input):
+    teacher_id: str = Field(min_length=1, max_length=80)
+    expected_version: int = Field(ge=0)
+    rate_cents: int | None = Field(..., strict=True, ge=0, le=100000000)
+    reason: str = Field(min_length=1, max_length=200)
+    command_ref: str = Field(min_length=1, max_length=80)
 
 
 class ClassTeacherInput(Input):
@@ -236,7 +334,7 @@ class ScheduleTemplateDeleteInput(Input):
 class AccountCreateInput(Input):
     login: str = Field(min_length=3, max_length=64, pattern=r'^[a-z0-9][a-z0-9_.-]{2,63}$')
     display_name: str = Field(min_length=1, max_length=80)
-    password: str | None = Field(default=None, repr=False, json_schema_extra={'writeOnly': True})
+    password: None = Field(default=None, repr=False)
     reason: str = Field(min_length=1, max_length=200)
     command_ref: str = Field(min_length=1, max_length=80)
     campus_id: str | None = Field(default=None, min_length=1, max_length=80)
@@ -245,6 +343,10 @@ class AccountCreateInput(Input):
 class RuntimeLogin(Login):
     organization: str = Field(default='', min_length=3, max_length=64)
     password: str = Field(min_length=1, repr=False, json_schema_extra={'writeOnly': True})
+
+
+class ActivateAccount(RuntimeLogin):
+    new_password: str = Field(min_length=1,max_length=1024,repr=False,json_schema_extra={'writeOnly':True})
 
 
 class PersonalProfileInput(Input):
@@ -281,7 +383,7 @@ class StaffAccessInput(Input):
     role: Literal['account_admin', 'campus_admin', 'performance_reviewer'] | None
     campus_id: str | None = Field(default=None, min_length=1, max_length=80)
     display_name: str | None = Field(default=None, min_length=1, max_length=80)
-    password: str | None = Field(default=None, repr=False, json_schema_extra={'writeOnly': True})
+    password: None = Field(default=None, repr=False)
     reason: str = Field(min_length=1, max_length=200)
 
 
@@ -310,6 +412,7 @@ class FeeProposalDecisionInput(Input):
 
 
 class LessonSubstituteInput(Input):
+    replaced_teacher_id: str | None = Field(default=None,min_length=1,max_length=80)
     teacher_id: str | None = Field(min_length=1, max_length=80)
     expected_version: int = Field(ge=0)
     reason: str = Field(min_length=1, max_length=200)
@@ -333,14 +436,20 @@ class StudentLongAbsenceInput(Input):
     command_ref: str = Field(min_length=1, max_length=80)
 
 class StudentLongAbsenceRestoreInput(Input):
+    first_day: str = Field(min_length=10, max_length=10)
+    impact_key: str = Field(min_length=1, max_length=100)
     class_id: str = Field(min_length=1, max_length=80)
     command_ref: str = Field(min_length=1, max_length=80)
 
 class TemporaryTransferInput(Input):
+    selection_key: str | None = Field(default=None,min_length=1,max_length=100)
+    replace_target_id: str | None = Field(default=None,min_length=1,max_length=200)
     target_lesson_id: str = Field(min_length=1, max_length=200)
     command_ref: str = Field(min_length=1, max_length=80)
 
 class TemporaryTransferUndoInput(Input):
+    expected_target_id: str | None = Field(default=None, min_length=1, max_length=200)
+    expected_revision: int | None = Field(default=None, ge=0)
     command_ref: str = Field(min_length=1, max_length=80)
 
 
@@ -348,9 +457,22 @@ class CrossCampusLessonInput(LessonSubstituteInput):
     teacher_id: str = Field(min_length=1, max_length=80)
 
 
+class AttendanceFixInput(Input):
+    lesson_id: str = Field(min_length=1,max_length=200)
+    student_id: str = Field(min_length=1,max_length=200)
+    expected_revision: int = Field(ge=0)
+    from_status: Literal['missing','arrived','leave']
+    reason: str = Field(min_length=1,max_length=200)
+    command_ref: str = Field(min_length=1,max_length=80)
+
+
 class StaffRequestDecision(Input):
     action: Literal['approved', 'rejected']
     reason: str = Field(min_length=1, max_length=200)
+
+
+class AbsenceDecision(StaffRequestDecision):
+    impact_key: str | None = Field(default=None,max_length=100)
 
 
 class TeacherAccountRequestInput(Input):
@@ -361,7 +483,7 @@ class TeacherAccountRequestInput(Input):
 
 
 class TeacherAccountRequestDecision(StaffRequestDecision):
-    password: str | None = Field(default=None, repr=False, json_schema_extra={'writeOnly': True})
+    password: None = Field(default=None, repr=False)
 
 
 class PayrollAdjustmentInput(Input):
@@ -370,7 +492,13 @@ class PayrollAdjustmentInput(Input):
     reason: str = Field(min_length=1, max_length=200)
 
 
+class PayrollQuestion(Input):
+    text: str = Field(min_length=1,max_length=500)
+    teacher_id: str | None = Field(default=None,min_length=1,max_length=80)
+
+
 class PayrollPublishInput(Input):
+    review_note: str = Field(default='', max_length=500)
     month: str = Field(pattern=r'^\d{4}-\d{2}$')
     source_digest: str = Field(pattern=r'^[0-9a-f]{64}$')
     adjustments: list[PayrollAdjustmentInput] = Field(default_factory=list, max_length=500)
@@ -385,13 +513,13 @@ class AccountStatusInput(Input):
 
 
 class AccountPasswordInput(Input):
-    password: str | None = Field(default=None, repr=False, json_schema_extra={'writeOnly': True})
+    operator_password: str = Field(min_length=1,max_length=1024,repr=False,json_schema_extra={'writeOnly':True})
     expected_version: int = Field(ge=0)
     reason: str = Field(min_length=1, max_length=200)
     command_ref: str = Field(min_length=1, max_length=80)
 
 
-class RenewalInput(Input):
+class RenewalInput(RegistrationInput):
     student_id: str = Field(min_length=1, max_length=80)
     course_id: str = Field(min_length=1, max_length=80)
     campus_id: str | None = Field(default=None, min_length=1, max_length=80)
@@ -448,6 +576,25 @@ class ReportGenerateInput(Input):
 
 class ReportRetryInput(Input):
     command_ref: str = Field(min_length=1, max_length=80)
+
+
+class LowHoursFollowupInput(Input):
+    student_id: str = Field(min_length=1, max_length=80)
+    class_id: str = Field(min_length=1, max_length=80)
+    teacher_id: str = Field(min_length=1, max_length=80)
+    state: Literal['contacted', 'considering', 'callback', 'declined']
+    next_date: str | None = Field(default=None, pattern=r'^\d{4}-\d{2}-\d{2}$')
+    note: str = Field(default='', max_length=200)
+    previous_id: str | None = Field(default=None, max_length=80)
+    balance_revision: int = Field(ge=0)
+    command_ref: str = Field(min_length=1, max_length=80)
+
+
+class AvatarConsentInput(Input):
+    profile_id: str = Field(min_length=1, max_length=80)
+    revision: int = Field(ge=0)
+    action: Literal['grant', 'revoke']
+    reference: str = Field(default='', max_length=120)
 
 
 class FaceProfileInput(Input):
@@ -560,7 +707,10 @@ def create_app(conninfo, clock=None, *, allow_test_client=False, face_key=None,
     @app.exception_handler(Problem)
     async def problem(request, error):
         headers = {'WWW-Authenticate': 'Bearer'} if error.status == 401 else {}
-        return JSONResponse({'error': {'code': error.code, 'message': error.message}},
+        detail = {'code':error.code,'message':error.message}
+        if hasattr(error,'kpi_issues'):
+            detail['issues'] = error.kpi_issues
+        return JSONResponse({'error': detail},
                             status_code=error.status, headers=headers)
 
     @app.exception_handler(RequestValidationError)
@@ -613,11 +763,19 @@ def create_app(conninfo, clock=None, *, allow_test_client=False, face_key=None,
             context = f'<small>{escape(" · ".join(details))}</small>' if details else ''
             classrooms.append(f'<li><strong>{escape(item["name"])}</strong>{context}</li>')
         binding_id = escape(student['id'], quote=True)
+        enabled = student['attendance_enabled']
+        setting, label_action = ('off', '关闭签到提醒') if enabled else ('on', '开启签到提醒')
+        binding_field = f'<input type="hidden" name="binding" value="{binding_id}">'
         return (f'<section class="parent-child"><h2>{escape(student["name"])}</h2>'
                 f'<dl class="parent-balance"><dt>{label}</dt><dd>{balance}</dd></dl>'
                 '<h3>当前班级</h3><ul class="parent-classrooms">' + ''.join(classrooms) + '</ul>'
-                f'<details><summary>管理绑定</summary><form method="post" action="{parent_path}">{hidden}'
-                f'<input type="hidden" name="binding" value="{binding_id}">'
+                f'<form method="post" action="{parent_path}">{hidden}{binding_field}'
+                f'<input type="hidden" name="attendance" value="{setting}">'
+                f'<button type="submit" class="secondary">{label_action}</button></form>'
+                '<p>此设置只影响你接收该学生的签到通知，仍可查看班级和课时。</p>'
+                '<details><summary>解除绑定</summary>'
+                f'<p>确认解除与{escape(student["name"])}的绑定？解绑后你将无法查看该学生的班级和课时，也不会再收到签到通知。其他监护人不受影响。</p>'
+                f'<form method="post" action="{parent_path}">{hidden}{binding_field}'
                 '<button type="submit" class="secondary">关闭通知并解绑</button></form></details></section>')
 
     def parent_page(request, message='', status=200, values=None, *, auto_sign_in=False):
@@ -652,7 +810,8 @@ def create_app(conninfo, clock=None, *, allow_test_client=False, face_key=None,
                     info = '<section><h2>申请进度</h2>' + info + '</section>'
             show_form = not (students or pending) or values is not None
             values = values or {}
-            labels = {'campus_name':'校区','class_name':'班级全称','student_name':'学生姓名','guardian_name':'监护人姓名'}
+            classroom = store.wechat_open_classroom(session)
+            labels = {'student_name':'学生姓名','guardian_name':'监护人姓名'}
             fields = ''.join(f'<label for="{key}">{labels[key]}</label><input id="{key}" name="{key}" type="text" '
                              f'maxlength="80" autocomplete="off" value="{escape(values.get(key, ""), quote=True)}" required>'
                              for key in labels)
@@ -660,10 +819,16 @@ def create_app(conninfo, clock=None, *, allow_test_client=False, face_key=None,
             for item in GUARDIAN_RELATIONSHIPS:
                 selected = ' selected' if item == values.get('relationship') else ''
                 options.append(f'<option{selected}>{item}</option>')
-            form = ('<p>按学校通知填写校区和班级。申请由该班任课老师核实。</p>'
+            if classroom:
+                fields = ''.join(f'<label for="{key}">{title}</label><select id="{key}" name="{key}" required>'
+                                 f'<option>{escape(classroom[key])}</option></select>'
+                                 for key, title in [('campus_name','校区'),('class_name','班级')]) + fields
+            form = ('<p>目前仅开放下列班级。请核对校区和班级后提交，由任课老师核实。其他班级请联系任课老师。</p>'
                     f'<form method="post" action="{parent_path}">' + hidden + fields
                     + '<label for="relationship">与学生的关系</label><select id="relationship" name="relationship" required>'
                     + ''.join(options) + '</select><button type="submit">提交绑定申请</button></form>')
+            if not classroom:
+                form = '<p>暂未开放绑定，请联系任课老师。</p>'
             if students or pending:
                 title = '绑定另一位学生' if students else '提交另一份申请'
                 form = f'<details{" open" if show_form else ""}><summary>{title}</summary>' + form + '</details>'
@@ -749,6 +914,10 @@ def create_app(conninfo, clock=None, *, allow_test_client=False, face_key=None,
                 await asyncio.to_thread(store.apply_wechat_parent, session, submitted)
             elif fields.keys() == {'invite'} and len(fields['invite']) == 1 and re.fullmatch(r'[A-Za-z0-9_-]{24}', fields['invite'][0]):
                 await asyncio.to_thread(store.bind_wechat_parent, session, fields['invite'][0])
+            elif (fields.keys() == {'binding', 'attendance'} and len(fields['binding']) == 1
+                  and re.fullmatch(r'[A-Za-z0-9_-]{1,80}', fields['binding'][0])
+                  and fields['attendance'] in (['on'], ['off'])):
+                await asyncio.to_thread(store.set_parent_alerts, session, fields['binding'][0], fields['attendance'] == ['on'])
             elif fields.keys() == {'binding'} and len(fields['binding']) == 1 and re.fullmatch(r'[A-Za-z0-9_-]{1,80}', fields['binding'][0]):
                 await asyncio.to_thread(store.unbind_wechat_parent, session, fields['binding'][0])
             else:
@@ -907,6 +1076,11 @@ def create_app(conninfo, clock=None, *, allow_test_client=False, face_key=None,
                 identity['wechat_teacher_review_enabled'] = True
         return identity
 
+    @app.post('/v1/auth/activate')
+    def activate_account(data: ActivateAccount, request: Request):
+        return store.login(data.organization,data.login,data.password,request.client.host if request.client else 'unknown',
+                           activation_password=data.new_password)
+
     @app.post('/v1/auth/login')
     def login(data: RuntimeLogin, request: Request):
         return store.login(data.organization, data.login, data.password, request.client.host if request.client else 'unknown')
@@ -931,6 +1105,18 @@ def create_app(conninfo, clock=None, *, allow_test_client=False, face_key=None,
     def admin_students(token: Token):
         return store.admin_students(token)
 
+    @app.get('/v1/admin/enrollment-preview')
+    def admin_enrollment_preview(class_id: str, token: Token, campus_id: str | None = None):
+        return store.enrollment_preview(token, class_id, campus_id=campus_id)
+
+    @app.get('/v1/teacher/enrollment-preview')
+    def teacher_enrollment_preview(class_id: str, token: Token):
+        return store.enrollment_preview(token, class_id, teacher=True)
+
+    @app.post('/v1/admin/students/check')
+    def check_student_receipt(data: StudentEnrollmentInput, token: Token):
+        return store.admin_create_student(token, data.model_dump(exclude_none=True), check_only=True)
+
     @app.post('/v1/admin/students', status_code=201)
     def admin_create_student(data: StudentEnrollmentInput, response: Response, token: Token):
         result = store.admin_create_student(token, data.model_dump(exclude_none=True))
@@ -941,6 +1127,26 @@ def create_app(conninfo, clock=None, *, allow_test_client=False, face_key=None,
     @app.put('/v1/admin/students/{student_id}')
     def admin_update_student(student_id: str, data: StudentUpdateInput, token: Token):
         return store.admin_update_student(token, student_id, data.model_dump())
+
+    @app.get('/v1/owner/campus-overview')
+    def owner_campus_overview(token: Token):
+        return store.owner_campus_overview(token)
+
+    @app.get('/v1/low-hours/{scope}')
+    def low_hours_followups(scope: Literal['teacher', 'campus'], token: Token):
+        return store.low_hours_followups(token, scope)
+
+    @app.post('/v1/low-hours/{scope}')
+    def save_low_hours_followup(scope: Literal['teacher', 'campus'], data: LowHoursFollowupInput, token: Token):
+        return store.low_hours_followups(token, scope, data.model_dump())
+
+    @app.get('/v1/admin/students/{student_id}/avatar-consent')
+    def avatar_consent(student_id: str, token: Token):
+        return store.admin_avatar_consent(token, student_id)
+
+    @app.put('/v1/admin/students/{student_id}/avatar-consent')
+    def change_avatar_consent(student_id: str, data: AvatarConsentInput, token: Token):
+        return store.admin_avatar_consent(token, student_id, data.model_dump())
 
     @app.put('/v1/admin/students/{student_id}/face-profile', status_code=201)
     def admin_face_profile(student_id: str, data: FaceProfileInput, response: Response, token: Token):
@@ -968,9 +1174,38 @@ def create_app(conninfo, clock=None, *, allow_test_client=False, face_key=None,
             response.status_code = 200
         return result
 
+    @app.get('/v1/refunds/{kind}/{key}')
+    def receipt_for_refund(token: Token, kind: Literal['renewal','enrollment'], key: str):
+        return store.request_refund(token, kind, key)
+
+    @app.post('/v1/refunds/{kind}/{key}')
+    def request_refund(token: Token, kind: Literal['renewal','enrollment'], key: str, data: ReceiptRefundInput):
+        return store.request_refund(token, kind, key, data.model_dump())
+
+    @app.put('/v1/refunds/{rid}')
+    def process_refund(token: Token, rid: str, data: RefundDecision):
+        return store.process_refund(token,rid,data.action,data.note)
+
+    @app.get('/v1/admin/course-accounts/{student_id}')
+    def course_accounts(token: Token, student_id: str):
+        return store.course_accounts(token, student_id)
+
+    @app.put('/v1/admin/course-accounts/{student_id}')
+    def update_course_accounts(token: Token, student_id: str, data: CourseAccountChange):
+        return store.course_accounts(token, student_id, data.model_dump())
+
+    def renewal_payload(data: RenewalInput):
+        # Preserve the legacy digest, including the default null campus_id.
+        exclude = {key for key in ('followup_teacher_id','paid_on','shared_source_confirmed') if getattr(data,key) is None}
+        return data.model_dump(exclude=exclude)
+
+    @app.post('/v1/admin/renewals/check')
+    def check_renewal_receipt(data: RenewalInput, token: Token):
+        return store.admin_renewal(token, renewal_payload(data), check_only=True)
+
     @app.post('/v1/admin/renewals', status_code=201)
     def admin_renewal(data: RenewalInput, response: Response, token: Token):
-        result = store.admin_renewal(token, data.model_dump(exclude={'followup_teacher_id'} if data.followup_teacher_id is None else None))
+        result = store.admin_renewal(token, renewal_payload(data))
         if result['duplicate']:
             response.status_code = 200
         return result
@@ -1010,6 +1245,10 @@ def create_app(conninfo, clock=None, *, allow_test_client=False, face_key=None,
     def admin_classes(token: Token):
         return store.admin_classes(token)
 
+    @app.post('/v1/admin/classes/preview')
+    def preview_class_schedule(data: CampusClassCreateInput, token: Token):
+        return store.preview_class_schedule(token, data.model_dump(exclude_none=True))
+
     @app.post('/v1/admin/classes', status_code=201)
     def admin_create_class(data: CampusClassCreateInput, response: Response, token: Token):
         result = store.admin_create_class(token, data.model_dump(exclude_none=True))
@@ -1019,15 +1258,31 @@ def create_app(conninfo, clock=None, *, allow_test_client=False, face_key=None,
 
     @app.put('/v1/admin/classes/{class_id}')
     def admin_update_class(class_id: str, data: ClassUpdateInput, token: Token):
-        return store.admin_update_class(token, class_id, data.model_dump())
+        return store.admin_update_class(token, class_id, data.model_dump(exclude_unset=True))
+
+    @app.post('/v1/admin/classes/{class_id}/handover/preview')
+    def preview_class_handover(class_id: str, data: HandoverPreview, token: Token):
+        return store.class_handover(token, class_id, data.model_dump(), 'preview')
+
+    @app.put('/v1/admin/classes/{class_id}/handover')
+    def submit_class_handover(class_id: str, data: HandoverSubmit, token: Token):
+        return store.class_handover(token, class_id, data.model_dump(), 'submit')
+
+    @app.post('/v1/admin/classes/{class_id}/handover/cancel')
+    def cancel_class_handover(class_id: str, data: HandoverCancel, token: Token):
+        return store.class_handover(token, class_id, data.model_dump(), 'cancel')
+
+    @app.put('/v1/admin/lessons/{lesson_id}/substitute-fee')
+    def set_substitute_fee(lesson_id: str, data: SubstituteFeeInput, token: Token):
+        return store.set_substitute_fee(token, lesson_id, data.model_dump())
 
     @app.put('/v1/admin/classes/{class_id}/teacher')
     def admin_set_class_teacher(class_id: str, data: ClassTeacherInput, token: Token):
         return store.admin_set_class_teacher(token, class_id, data.model_dump())
 
     @app.get('/v1/admin/teachers')
-    def admin_teachers(token: Token):
-        return store.admin_teachers(token)
+    def admin_teachers(token: Token, campus_id: str | None = None):
+        return store.admin_teachers(token, campus_id)
 
     @app.get('/v1/admin/accounts')
     def admin_accounts(token: Token):
@@ -1051,6 +1306,10 @@ def create_app(conninfo, clock=None, *, allow_test_client=False, face_key=None,
         if result['duplicate']:
             response.status_code = 200
         return result
+
+    @app.get('/v1/admin/accounts/{user_id}/handoff')
+    def account_handoff(user_id: str, token: Token):
+        return store.account_handoff(token, user_id)
 
     @app.put('/v1/admin/accounts/{user_id}/status')
     def admin_set_account_status(user_id: str, data: AccountStatusInput, token: Token):
@@ -1134,6 +1393,26 @@ def create_app(conninfo, clock=None, *, allow_test_client=False, face_key=None,
     def teacher_class_requests(token: Token):
         return store.student_class_requests(token, staff=False)
 
+    @app.post('/v1/teacher/attendance-fixes')
+    def create_attendance_fix(token: Token,data: AttendanceFixInput):
+        return store.request_attendance_fix(token,data.model_dump())
+
+    @app.get('/v1/teacher/attendance-fixes')
+    def my_attendance_fixes(token: Token):
+        return store.attendance_fixes(token,staff=False)
+
+    @app.get('/v1/performance/attendance-fixes')
+    def settled_attendance_fixes(token: Token):
+        return store.attendance_fixes(token,staff=True,differences=True)
+
+    @app.get('/v1/admin/attendance-fixes')
+    def campus_attendance_fixes(token: Token):
+        return store.attendance_fixes(token,staff=True)
+
+    @app.put('/v1/admin/attendance-fixes/{request_id}')
+    def decide_attendance_fix(request_id: str,token: Token,data: StaffRequestDecision):
+        return store.decide_attendance_fix(token,request_id,data.model_dump())
+
     @app.post('/v1/teacher/class-requests', status_code=201)
     def request_student_class_change(data: StudentClassRequestInput, token: Token):
         return store.request_student_class_change(token, data.model_dump())
@@ -1158,13 +1437,25 @@ def create_app(conninfo, clock=None, *, allow_test_client=False, face_key=None,
     def admin_long_absences(token: Token):
         return store.student_long_absences(token, staff=True)
 
+    @app.get('/v1/teacher/long-absence-impact')
+    def teacher_absence_impact(token: Token, student_id: str, class_id: str):
+        return store.long_absence_impact(token,student_id=student_id,class_id=class_id)
+
+    @app.get('/v1/admin/long-absences/{request_id}/impact')
+    def admin_absence_impact(token: Token, request_id: str):
+        return store.long_absence_impact(token,request_id=request_id)
+
     @app.put('/v1/admin/long-absences/{request_id}')
-    def decide_student_long_absence(request_id: str, data: StaffRequestDecision, token: Token):
+    def decide_student_long_absence(request_id: str, data: AbsenceDecision, token: Token):
         return store.decide_student_long_absence(token, request_id, data.model_dump())
 
     @app.get('/v1/admin/long-absences/{request_id}/restore-options')
     def long_absence_restore_options(request_id: str, token: Token):
         return store.student_long_absence_restore_options(token, request_id)
+
+    @app.get('/v1/admin/long-absences/{request_id}/restore-preview')
+    def restore_preview(request_id: str, class_id: str, first_day: str, token: Token):
+        return store.restore_preview(token, request_id, class_id, first_day)
 
     @app.post('/v1/admin/long-absences/{request_id}/restore')
     def restore_student_long_absence(request_id: str, data: StudentLongAbsenceRestoreInput, token: Token):
@@ -1201,6 +1492,10 @@ def create_app(conninfo, clock=None, *, allow_test_client=False, face_key=None,
     @app.put('/v1/admin/teacher-account-requests/{request_id}')
     def decide_teacher_account_request(request_id: str, data: TeacherAccountRequestDecision, token: Token):
         return store.decide_teacher_account_request(token, request_id, data.model_dump())
+
+    @app.post('/v1/payroll/{month}/question')
+    def payroll_question(token: Token, month: str, data: PayrollQuestion):
+        return store.payroll_question(token, month, data.text, data.teacher_id)
 
     @app.get('/v1/payroll/preview')
     def payroll_preview(token: Token, month: str):
@@ -1242,8 +1537,9 @@ def create_app(conninfo, clock=None, *, allow_test_client=False, face_key=None,
         return store.stage_workbench_kpi_campus_image(token, draft, campus, image)
 
     @app.put('/v1/workbench/kpi-publish')
-    def publish_workbench_kpi(token: Token, draft: str, image: Annotated[bytes, Body(media_type='image/jpeg')]):
-        return store.publish_workbench_kpi(token, draft, image)
+    def publish_workbench_kpi(token: Token, draft: str, image: Annotated[bytes, Body(media_type='image/jpeg')],
+                              x_kpi_reason: Annotated[str,Header(max_length=2400)]=''):
+        return store.publish_workbench_kpi(token,draft,image,unquote(x_kpi_reason))
 
     @app.get('/v1/workbench/kpi-image')
     def workbench_kpi_image(token: Token, month: str, revision: int):
@@ -1290,9 +1586,33 @@ def create_app(conninfo, clock=None, *, allow_test_client=False, face_key=None,
     def save_workbench_weekly_plan_lead(campus_id: str, data: WorkbenchCampusLeadInput, token: Token):
         return store.workbench_weekly_plan_leads(token, campus=campus_id, data=data.model_dump())
 
+    @app.put('/v1/owner/reward-rules/{campus_id}/backup')
+    def set_reward_backup(campus_id: str, data: RewardBackupInput, token: Token):
+        return store.set_reward_backup(token,campus_id,data.user_id)
+
+    @app.get('/v1/owner/reward-rules')
+    def reward_rules(token: Token):
+        return store.reward_rules(token)
+
+    @app.post('/v1/owner/reward-rules')
+    def add_reward_rule(data: CampusRewardRule, token: Token):
+        return store.reward_rules(token, data.model_dump())
+
+    @app.put('/v1/workbench/enrollment/{enrollment_id}/payment')
+    def enrollment_payment(enrollment_id: str, data: EnrollmentPayment, token: Token):
+        return store.fill_enrollment_payment(token, enrollment_id, data.model_dump())
+
+    @app.post('/v1/workbench/enrollment/{enrollment_id}/payment/check')
+    def enrollment_payment_check(enrollment_id: str, data: EnrollmentPayment, token: Token):
+        return store.fill_enrollment_payment(token, enrollment_id, data.model_dump(), check_only=True)
+
     @app.get('/v1/workbench/enrollment')
     def workbench_enrollment(token: Token, date: str, monthly: bool = False, summary_only: bool = False):
         return store.workbench_enrollment(token, date, monthly, summary_only)
+
+    @app.get('/v1/workbench/registration-rates')
+    def registration_rates(token: Token, campus_id: str | None = None):
+        return store.registration_rates(token, campus_id)
 
     @app.get('/v1/workbench/registration-options')
     def reviewer_registration_options(token: Token, kind: Literal['enrollment', 'renewal'], campus_id: str | None = None):
@@ -1301,6 +1621,10 @@ def create_app(conninfo, clock=None, *, allow_test_client=False, face_key=None,
     @app.put('/v1/workbench/enrollment/{enrollment_id}/bonus')
     def decide_enrollment_bonus(enrollment_id: str, data: WorkbenchBonusInput, token: Token):
         return store.decide_enrollment_bonus(token, enrollment_id, data.model_dump())
+
+    @app.put('/v1/workbench/rewards/{kind}/{receipt_id}/adjustment')
+    def adjust_reward(kind: Literal['enrollment','renewal'], receipt_id: str, data: RewardAdjustmentInput, token: Token):
+        return store.adjust_reward(token, kind, receipt_id, data.model_dump())
 
     @app.put('/v1/workbench/renewals/{renewal_id}')
     def supplement_workbench_renewal(renewal_id: str, data: WorkbenchRenewalInput, token: Token):
@@ -1378,8 +1702,12 @@ def create_app(conninfo, clock=None, *, allow_test_client=False, face_key=None,
         return store.admin_weekly_report(token, week_start)
 
     @app.get('/v1/admin/reports/monthly')
-    def admin_monthly_report(token: Token, month: str | None = None):
-        return store.admin_monthly_report(token, month)
+    def admin_monthly_report(token: Token, month: str | None = None, compact: bool = False):
+        return store.admin_monthly_report(token, month, compact=compact)
+
+    @app.post('/v1/admin/reports/monthly/details')
+    def admin_monthly_details(token: Token, data: MonthlyDetailInput):
+        return store.admin_monthly_details(token, **data.model_dump())
 
     @app.get('/v1/admin/report-runs')
     def admin_report_runs(token: Token, kind: str, period_start: str):
@@ -1461,7 +1789,7 @@ def create_app(conninfo, clock=None, *, allow_test_client=False, face_key=None,
     @app.post('/v1/teacher/lessons/{lesson_id}/students/{student_id}/temporary-transfer', status_code=201)
     def teacher_temporary_transfer(lesson_id: str, student_id: str, data: TemporaryTransferInput,
                                    response: Response, token: Token):
-        result = store.teacher_temporary_transfer(token, lesson_id, student_id, data.model_dump())
+        result = store.teacher_temporary_transfer(token, lesson_id, student_id, data.model_dump(exclude_none=True))
         if result['duplicate']:
             response.status_code = 200
         return result
@@ -1469,7 +1797,7 @@ def create_app(conninfo, clock=None, *, allow_test_client=False, face_key=None,
     @app.post('/v1/teacher/lessons/{lesson_id}/students/{student_id}/temporary-transfer/undo')
     def teacher_undo_temporary_transfer(lesson_id: str, student_id: str, data: TemporaryTransferUndoInput,
                                         token: Token):
-        return store.teacher_undo_temporary_transfer(token, lesson_id, student_id, data.model_dump())
+        return store.teacher_undo_temporary_transfer(token, lesson_id, student_id, data.model_dump(exclude_none=True))
 
     @app.put('/v1/teacher/lessons/{lesson_id}/face-profile', status_code=201)
     def teacher_face_profile(lesson_id: str, data: TeacherFaceProfileInput, response: Response, token: Token):
