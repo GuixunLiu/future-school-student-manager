@@ -276,8 +276,11 @@ class RuntimeStore(ReceiptRefunds, CourseAccounts, Workbench, KpiReports, StaffW
                         if verify_password(password, credential['password_hash'] if credential else None,
                                            enforce_length=False):
                             activating = row['password_reset_required'] and (row['activation_expires_at'] or 0)>now
+                            # Give existing users a way to sign in and replace
+                            # their original password after rolling out activation.
+                            can_reuse = row['legacy_password'] or not is_blocked_password(password)
                             if (activation_password is not None and activating) or (
-                                    activation_password is None and not row['password_reset_required'] and not is_blocked_password(password)):
+                                    activation_password is None and not row['password_reset_required'] and can_reuse):
                                 matches.append(row)
                     if len(matches) != 1:
                         for bucket, maximum, row in limits:

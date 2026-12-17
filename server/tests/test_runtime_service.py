@@ -4294,7 +4294,13 @@ class RuntimeBusinessTests(PermissionAlignmentChecks, unittest.TestCase):
         target='fiction-teacher-a'
         path='/v1/admin/accounts/teacher-a/password'
         self.assertTrue(self.store.me(ORGANIZATION_ADMIN_TOKEN)['legacy_password'])
+        legacy = self.store.login('fiction',target,'123456','fixture')['access_token']
+        self.assertTrue(self.store.me(legacy)['legacy_password'])
+        with self.store.connect() as db:
+            db.execute("UPDATE users SET legacy_password=FALSE WHERE id='teacher-a'")
         self.assert_problem(401,'invalid_login',self.store.login,'fiction',target,'123456','fixture')
+        with self.store.connect() as db:
+            db.execute("UPDATE users SET legacy_password=TRUE WHERE id='teacher-a'")
         def account():
             return next(r for r in self.store.admin_accounts(ORGANIZATION_ADMIN_TOKEN)['items'] if r['id']=='teacher-a')
         self.assertTrue(account()['legacy_password'])

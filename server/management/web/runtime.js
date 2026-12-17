@@ -214,7 +214,7 @@ function login(){
   }catch(error){
    if(errorMessage.isConnected){
     errorMessage.textContent=error.status===401?(activate?'账号或激活码无效。请核对是否已使用或超过 24 小时。':
-     '账号或密码无效。原共用密码已停用，请联系账号管理员核验身份并领取激活码。'):error.message;
+     '账号或密码无效。如已重置，请联系账号管理员核验身份并领取激活码。'):error.message;
     if(error.status===401){password.value='';password.focus();}
    }
    else showError(error);
